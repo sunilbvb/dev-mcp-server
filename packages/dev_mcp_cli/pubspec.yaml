@@ -1,0 +1,23 @@
+name: dev_mcp_cli
+description: CLI, local HTTP API server, and MCP stdio bridge for dev-mcp-server.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  args: ^2.6.0
+  dev_mcp_core:
+    path: ../dev_mcp_core
+  http: ^1.3.0
+  path: ^1.9.1
+  shelf: ^1.4.2
+  shelf_static: ^1.1.3
+
+dev_dependencies:
+  lints: ^5.1.1
+  test: ^1.25.15
+
+executables:
+  dev-mcp: dev_mcp

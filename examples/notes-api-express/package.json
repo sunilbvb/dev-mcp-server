@@ -1,0 +1,12 @@
+{
+  "name": "notes-api-express",
+  "version": "1.0.0",
+  "description": "Sample Notes API (Express) to demo dev-mcp-server Capability Report and MCP generation",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}
