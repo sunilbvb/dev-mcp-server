@@ -21,17 +21,47 @@ class WorkflowGroupsTab extends StatelessWidget {
       padding: const EdgeInsets.all(20),
       children: [
         Card(
-          child: SwitchListTile(
-            value: report.useGroupedTools,
-            onChanged: (v) =>
-                onReportChanged(report.copyWith(useGroupedTools: v)),
-            title: const Text(
-              'Expose Task-Grouped Workflow Tools (Recommended for large APIs)',
-              style: TextStyle(fontWeight: FontWeight.w600),
-            ),
-            subtitle: const Text(
-              'Combines related endpoints (e.g. GET/POST/DELETE /notes) into a single tool like manage_notes(action, ...) so models choose tools reliably.',
-            ),
+          child: Column(
+            children: [
+              SwitchListTile(
+                value: report.useGroupedTools,
+                onChanged: (v) =>
+                    onReportChanged(report.copyWith(useGroupedTools: v)),
+                title: const Text(
+                  'Expose Task-Grouped Workflow Tools (Recommended for large APIs)',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: const Text(
+                  'Combines related endpoints (e.g. GET/POST/DELETE /notes) into a single tool like manage_notes(action, ...) so models choose tools reliably.',
+                ),
+              ),
+              const Divider(height: 1),
+              SwitchListTile(
+                value: report.useLazyTools,
+                onChanged: (v) =>
+                    onReportChanged(report.copyWith(useLazyTools: v)),
+                title: const Text(
+                  'Lazy Tool Discovery Mode (--lazy-tools)',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: const Text(
+                  'Exposes 3 constant-overhead meta-tools (search_tools, get_tool_schema, invoke_tool) to keep context token cost minimal on huge codebases.',
+                ),
+              ),
+              const Divider(height: 1),
+              SwitchListTile(
+                value: report.includeDevLoop,
+                onChanged: (v) =>
+                    onReportChanged(report.copyWith(includeDevLoop: v)),
+                title: const Text(
+                  'Coding-Agent Dev-Loop Profile (--profile coding-agent)',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: const Text(
+                  'Adds git_changed_packages, test_affected, app_start / app_logs / app_stop, and verify_live_contract tools for active coding loops.',
+                ),
+              ),
+            ],
           ),
         ),
         const SizedBox(height: 16),

@@ -10,6 +10,8 @@ import 'package:shelf_static/shelf_static.dart';
 
 import 'ai_discovery.dart';
 import 'chat_agent.dart';
+import 'eval_runner.dart';
+import 'mcp_auditor_runner.dart';
 import 'mcp_bridge.dart';
 import 'runtime_utils.dart';
 
@@ -132,7 +134,14 @@ class UiServer {
 
       if (path == 'api/report' && request.method == 'PUT') {
         final body = await _readJsonBody(request);
-        _activeReport = CapabilityReport.fromJson(body);
+        var updated = CapabilityReport.fromJson(body);
+        if (updated.includeDevLoop != (_activeReport?.includeDevLoop ?? false)) {
+          updated = DevLoopProfileBuilder().apply(
+            updated,
+            enable: updated.includeDevLoop,
+          );
+        }
+        _activeReport = updated;
         return _jsonResponse(_buildStatePayload());
       }
 
@@ -222,6 +231,22 @@ class UiServer {
 
       if (path == 'api/discover-ai' && request.method == 'POST') {
         return await _handleAiDiscover(request);
+      }
+
+      if (path == 'api/audit' && request.method == 'POST') {
+        return await _handleAudit(request);
+      }
+
+      if (path == 'api/activity' && request.method == 'GET') {
+        return _handleActivity();
+      }
+
+      if (path == 'api/replay' && request.method == 'POST') {
+        return await _handleReplay(request);
+      }
+
+      if (path == 'api/eval' && request.method == 'POST') {
+        return await _handleEval(request);
       }
 
       return await _serveStaticOrFallback(request);
@@ -345,10 +370,15 @@ class UiServer {
         Map<String, dynamic>.from(body['report'] as Map),
       );
     }
-    final report = _activeReport;
+    var report = _activeReport;
     if (report == null) {
       return _jsonResponse({'error': 'Scan a project first.'}, status: 400);
     }
+    report = DevLoopProfileBuilder().apply(
+      report,
+      enable: report.includeDevLoop,
+    );
+    _activeReport = report;
 
     final outputDir = (body['outputDir'] as String?)?.trim();
     final artifacts = _generator.generate(
@@ -541,16 +571,122 @@ class UiServer {
     final clientConfigs = (report != null && outputDir != null)
         ? _generator.buildClientConfigs(report, outputDir)
         : const <String, String>{};
+    final metaMcpConfigs = report != null
+        ? _generator.buildMetaMcpConfigs(report.projectPath)
+        : const <String, String>{};
+    final agentsGuide = (report != null && outputDir != null)
+        ? _generator.buildAgentsGuide(report, outputDir)
+        : '';
 
     return {
       'report': report?.toJson(),
       'outputDir': outputDir,
       'artifacts': _lastArtifacts?.toJson(),
       'clientConfigs': clientConfigs,
+      'metaMcpConfigs': metaMcpConfigs,
+      'agentsGuide': agentsGuide,
       'bridgeRunning': _bridge.isRunning,
       'activeServerFile': _bridge.activeServerFile,
       'webBuildFound': _resolveWebBuildDir() != null,
     };
+  }
+
+  Future<Response> _handleAudit(Request request) async {
+    final body = await _readJsonBody(request);
+    final url = (body['url'] as String?)?.trim() ?? '';
+    final command = (body['command'] as String?)?.trim() ?? '';
+    final runner = McpAuditRunner();
+
+    late final McpAuditReport auditReport;
+    if (url.isNotEmpty) {
+      auditReport = await runner.auditHttp(Uri.parse(url));
+    } else if (command.isNotEmpty) {
+      final cmdArgs = (body['args'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList();
+      auditReport = await runner.auditStdio(
+        executable: command,
+        args: cmdArgs,
+        workingDirectory: _activeReport?.projectPath,
+      );
+    } else {
+      final report = _activeReport;
+      if (report == null) {
+        return _jsonResponse({'error': 'Scan and generate a project first, or pass url/command.'}, status: 400);
+      }
+      final outputDir = (body['outputDir'] as String?)?.trim() ??
+          _lastArtifacts?.outputDir ??
+          p.join(report.projectPath, '.dev-mcp');
+      final serverFile = File(p.join(outputDir, 'bin', 'server.dart'));
+      if (!serverFile.existsSync()) {
+        return _jsonResponse({'error': 'Generated server not found at ${serverFile.path}.'}, status: 400);
+      }
+      auditReport = await runner.auditStdio(
+        executable: resolveDartExecutable(),
+        args: ['run', serverFile.path],
+        workingDirectory: outputDir,
+      );
+    }
+
+    return _jsonResponse(auditReport.toJson());
+  }
+
+  Response _handleActivity() {
+    final report = _activeReport;
+    if (report == null) {
+      return _jsonResponse({'entries': const <dynamic>[]});
+    }
+    final outputDir = _lastArtifacts?.outputDir ?? p.join(report.projectPath, '.dev-mcp');
+    final logFile = File(p.join(outputDir, 'audit.jsonl'));
+    if (!logFile.existsSync()) {
+      return _jsonResponse({'entries': const <dynamic>[], 'logPath': logFile.path});
+    }
+    final entries = <Map<String, dynamic>>[];
+    for (final line in logFile.readAsLinesSync().reversed.take(100)) {
+      if (line.trim().isEmpty) continue;
+      try {
+        final decoded = jsonDecode(line);
+        if (decoded is Map) entries.add(Map<String, dynamic>.from(decoded));
+      } catch (_) {}
+    }
+    return _jsonResponse({'entries': entries, 'logPath': logFile.path});
+  }
+
+  Future<Response> _handleReplay(Request request) async {
+    if (!_bridge.isRunning) {
+      return _jsonResponse(
+        {'error': 'Start the MCP bridge first to replay logged calls.'},
+        status: 400,
+      );
+    }
+    final body = await _readJsonBody(request);
+    final name = body['toolName']?.toString() ?? body['name']?.toString() ?? '';
+    final args = Map<String, dynamic>.from(
+      (body['arguments'] as Map?) ?? const {},
+    );
+    if (name.isEmpty) {
+      return _jsonResponse({'error': 'Missing toolName to replay.'}, status: 400);
+    }
+    final outcome = await _bridge.callTool(name, args);
+    return _jsonResponse(outcome);
+  }
+
+  Future<Response> _handleEval(Request request) async {
+    final report = _activeReport;
+    if (report == null) {
+      return _jsonResponse({'error': 'Scan a project first.'}, status: 400);
+    }
+    final body = await _readJsonBody(request);
+    final geminiKey = (body['geminiApiKey'] as String?)?.trim();
+    final modes = (body['modes'] as List<dynamic>? ?? const ['flat', 'grouped', 'lazy'])
+        .map((e) => e.toString())
+        .toList();
+    final res = await EvalRunner().evaluate(
+      report: report,
+      modes: modes,
+      geminiApiKey: geminiKey,
+    );
+    return _jsonResponse(res);
   }
 
   Future<Map<String, dynamic>> _readJsonBody(Request request) async {

@@ -38,6 +38,8 @@ class _InspectorChatTabState extends State<InspectorChatTab> {
   String? _inspectorOutput;
   bool _busy = false;
   final List<Map<String, dynamic>> _messages = [];
+  List<Map<String, dynamic>> _activity = [];
+  String? _evalSummary;
 
   @override
   void initState() {
@@ -148,8 +150,57 @@ class _InspectorChatTabState extends State<InspectorChatTab> {
       setState(() {
         _inspectorOutput = const JsonEncoder.withIndent('  ').convert(outcome);
       });
+      await _refreshActivity();
     } catch (e) {
       setState(() => _inspectorOutput = 'Tool call failed: $e');
+    } finally {
+      setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _refreshActivity() async {
+    try {
+      final entries = await widget.api.fetchActivity();
+      if (mounted) {
+        setState(() => _activity = entries);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _replayEntry(Map<String, dynamic> entry) async {
+    setState(() => _busy = true);
+    try {
+      final name = entry['toolName']?.toString() ?? '';
+      final args = Map<String, dynamic>.from(
+        (entry['arguments'] as Map?) ?? const {},
+      );
+      final outcome = await widget.api.replayCall(
+        toolName: name,
+        arguments: args,
+      );
+      setState(() {
+        _inspectorOutput = const JsonEncoder.withIndent('  ').convert(outcome);
+      });
+      await _refreshActivity();
+    } catch (e) {
+      setState(() => _inspectorOutput = 'Replay failed: $e');
+    } finally {
+      setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _runEvals() async {
+    setState(() => _busy = true);
+    try {
+      final res = await widget.api.runEvals(
+        geminiApiKey: _geminiKeyCtrl.text,
+      );
+      setState(() {
+        _evalSummary = const JsonEncoder.withIndent('  ').convert(res['results']);
+        _inspectorOutput = _evalSummary;
+      });
+    } catch (e) {
+      setState(() => _inspectorOutput = 'Eval failed: $e');
     } finally {
       setState(() => _busy = false);
     }
@@ -241,6 +292,16 @@ class _InspectorChatTabState extends State<InspectorChatTab> {
                       icon: const Icon(Icons.stop_rounded),
                       label: const Text('Stop'),
                     ),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _refreshActivity,
+                    icon: const Icon(Icons.history_rounded, size: 18),
+                    label: Text('Activity (${_activity.length})'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _runEvals,
+                    icon: const Icon(Icons.assessment_outlined, size: 18),
+                    label: const Text('Run Evals'),
+                  ),
                   SizedBox(
                     width: 260,
                     child: TextField(
@@ -267,6 +328,61 @@ class _InspectorChatTabState extends State<InspectorChatTab> {
               ],
             ),
           ),
+          if (_activity.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 125,
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Recent Agent Activity (audit.jsonl) & Replay',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 6),
+                      Expanded(
+                        child: ListView.builder(
+                          itemCount: _activity.length,
+                          itemBuilder: (context, index) {
+                            final entry = _activity[index];
+                            final name = entry['toolName']?.toString() ?? '';
+                            final ms = entry['durationMs'] ?? 0;
+                            final isErr = entry['isError'] == true;
+                            return Row(
+                              children: [
+                                Icon(
+                                  isErr ? Icons.error_outline : Icons.check_circle_outline,
+                                  size: 14,
+                                  color: isErr ? const Color(0xFFEF4444) : const Color(0xFF10B981),
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    '$name (${ms}ms) ${jsonEncode(entry['arguments'] ?? const {})}',
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontFamily: 'monospace', fontSize: 11.5),
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: (_busy || !widget.bridgeRunning)
+                                      ? null
+                                      : () => _replayEntry(entry),
+                                  child: const Text('Replay', style: TextStyle(fontSize: 11.5)),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -459,11 +575,13 @@ class _InspectorChatTabState extends State<InspectorChatTab> {
           children: [
             Row(
               children: [
-                const Text(
-                  'Test Chat (Multi-Turn)',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                const Expanded(
+                  child: Text(
+                    'Test Chat (Multi-Turn)',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  ),
                 ),
-                const Spacer(),
                 if (_messages.isNotEmpty)
                   TextButton.icon(
                     onPressed: () => setState(() => _messages.clear()),

@@ -47,11 +47,29 @@ class AiDiscoveryService {
     'pom.xml',
     'build.gradle',
     'build.gradle.kts',
+    'composer.json',
+    'Gemfile',
+    'mix.exs',
     'Makefile',
+    'justfile',
+    'Justfile',
+    'Taskfile.yml',
+    'Taskfile.yaml',
     'Dockerfile',
     'docker-compose.yml',
+    'docker-compose.yaml',
+    'compose.yml',
+    'compose.yaml',
     'l10n.yaml',
   };
+
+  /// Returns true when deterministic scanners only produced baseline inspection
+  /// tools (or nothing) and no executable HTTP/CLI/DB capabilities were found.
+  bool needsAiFallback(CapabilityReport report) {
+    return !report.operations.any(
+      (op) => op.method != 'INSPECT',
+    );
+  }
 
   /// Builds a secret-safe snapshot of the directory tree and non-secret manifests/entrypoints.
   Map<String, dynamic> buildSafeProjectSnapshot(Directory rootDir) {
@@ -298,12 +316,19 @@ ${jsonEncode(snapshot)}
 
   bool _isSecretFile(String fileName) {
     final lower = fileName.toLowerCase();
-    if (lower == '.env' || lower.startsWith('.env.local') || lower.startsWith('.env.prod')) {
+    if (lower == '.env' ||
+        lower.startsWith('.env.local') ||
+        lower.startsWith('.env.prod')) {
       return true;
     }
     return lower.endsWith('.pem') ||
         lower.endsWith('.key') ||
         lower.endsWith('.p12') ||
+        lower.endsWith('.pfx') ||
+        lower.endsWith('.jks') ||
+        lower.endsWith('.keystore') ||
+        lower.endsWith('.tfvars') ||
+        lower.startsWith('id_rsa') ||
         lower.contains('secret') ||
         lower.contains('credential');
   }
@@ -311,15 +336,33 @@ ${jsonEncode(snapshot)}
   bool _shouldIncludeSnippet(String fileName, String relPath) {
     if (_manifestNames.contains(fileName)) return true;
     final lower = relPath.toLowerCase();
-    return lower.endsWith('main.dart') ||
+    final base = fileName.toLowerCase();
+    if (base.startsWith('readme') ||
+        base.endsWith('.csproj') ||
+        base.endsWith('.graphql') ||
+        base.endsWith('.gql') ||
+        base.endsWith('.proto') ||
+        base.endsWith('.sh')) {
+      return true;
+    }
+    if (lower.endsWith('main.dart') ||
         lower.endsWith('main.go') ||
         lower.endsWith('main.rs') ||
         lower.endsWith('main.py') ||
+        lower.endsWith('program.cs') ||
+        lower.endsWith('routes.rb') ||
+        lower.endsWith('router.ex') ||
         lower.endsWith('app.ts') ||
         lower.endsWith('app.js') ||
         lower.endsWith('index.ts') ||
         lower.endsWith('index.js') ||
         lower.endsWith('server.ts') ||
-        lower.endsWith('server.js');
+        lower.endsWith('server.js')) {
+      return true;
+    }
+    // Include non-standard route, controller, handler, API, CLI, and script files.
+    return RegExp(
+      r'(route|controller|handler|endpoint|api|cli|cmd|script|worker)',
+    ).hasMatch(lower);
   }
 }

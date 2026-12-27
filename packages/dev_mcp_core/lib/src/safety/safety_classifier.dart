@@ -45,6 +45,25 @@ class SafetyClassifier {
         safety = OperationSafety.write;
         reasons.add('CLI script can modify files or start processes');
       }
+    } else if (method == 'HANDLER' || method == 'DEVLOOP') {
+      if (op.safety == OperationSafety.readOnly) {
+        safety = OperationSafety.readOnly;
+      } else if (op.safety == OperationSafety.destructive) {
+        safety = OperationSafety.destructive;
+        reasons.add('$method operation marked destructive');
+      } else {
+        safety = OperationSafety.write;
+        reasons.add('$method operation executes local code or process control');
+      }
+    } else if (method == 'GRPC') {
+      if (RegExp(r'(^|_)(get|list|find|search|fetch|health|check|read)(_|$)',
+              caseSensitive: false)
+          .hasMatch(op.toolName)) {
+        safety = OperationSafety.readOnly;
+      } else {
+        safety = OperationSafety.write;
+        reasons.add('gRPC RPC call can create or modify remote state');
+      }
     } else if (op.source == OperationSource.rules &&
         op.safety == OperationSafety.readOnly) {
       safety = OperationSafety.readOnly;

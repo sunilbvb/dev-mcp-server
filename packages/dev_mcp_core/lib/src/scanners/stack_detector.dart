@@ -147,6 +147,7 @@ class StackDetector {
       }
       if (allDeps.contains('fastify')) stacks.add('Fastify');
       if (allDeps.contains('hono')) stacks.add('Hono');
+      if (allDeps.contains('koa')) stacks.add('Koa');
       if (allDeps.contains('@nestjs/core')) {
         hasNest = true;
         stacks.add('NestJS');
@@ -232,6 +233,77 @@ class StackDetector {
         gradleFile.existsSync() ||
         gradleKtsFile.existsSync()) {
       stacks.add('JVM');
+    }
+
+    // 4b. Polyglot / previously unsupported frameworks & contracts
+    final rbFiles = collectSourceFiles(rootDir, extensions: {'.rb'});
+    if (File(p.join(rootDir.path, 'Gemfile')).existsSync() || rbFiles.isNotEmpty) {
+      stacks.add('Ruby');
+      if (File(p.join(rootDir.path, 'config', 'routes.rb')).existsSync() ||
+          rbFiles.any((f) => _safeRead(f).contains('Rails.application.routes'))) {
+        stacks.add('Ruby/Rails');
+      }
+    }
+
+    final phpFiles = collectSourceFiles(rootDir, extensions: {'.php'});
+    final composerFile = File(p.join(rootDir.path, 'composer.json'));
+    if (composerFile.existsSync() || phpFiles.isNotEmpty) {
+      stacks.add('PHP');
+      if (File(p.join(rootDir.path, 'artisan')).existsSync() ||
+          (composerFile.existsSync() &&
+              _safeRead(composerFile).toLowerCase().contains('laravel'))) {
+        stacks.add('PHP/Laravel');
+      }
+    }
+
+    final csFiles = collectSourceFiles(rootDir, extensions: {'.cs'});
+    final csprojFiles = collectSourceFiles(rootDir, extensions: {'.csproj', '.sln'});
+    if (csprojFiles.isNotEmpty || csFiles.isNotEmpty) {
+      stacks.add('C#/.NET');
+      if (csFiles.any((f) {
+        final txt = _safeRead(f);
+        return txt.contains('MapGet(') ||
+            txt.contains('MapPost(') ||
+            txt.contains('[HttpGet') ||
+            txt.contains('[ApiController]');
+      })) {
+        stacks.add('ASP.NET');
+      }
+    }
+
+    final exFiles = collectSourceFiles(rootDir, extensions: {'.ex', '.exs'});
+    if (File(p.join(rootDir.path, 'mix.exs')).existsSync() || exFiles.isNotEmpty) {
+      stacks.add('Elixir');
+      if (exFiles.any((f) => _safeRead(f).contains('Phoenix.Router'))) {
+        stacks.add('Phoenix');
+      }
+    }
+
+    if (collectSourceFiles(rootDir, extensions: {'.graphql', '.gql'}).isNotEmpty) {
+      stacks.add('GraphQL');
+    }
+    if (collectSourceFiles(rootDir, extensions: {'.proto'}).isNotEmpty) {
+      stacks.add('gRPC/Protobuf');
+    }
+    if (File(p.join(rootDir.path, 'docker-compose.yml')).existsSync() ||
+        File(p.join(rootDir.path, 'docker-compose.yaml')).existsSync() ||
+        File(p.join(rootDir.path, 'compose.yml')).existsSync()) {
+      hints.add('docker-compose');
+    }
+    if (File(p.join(rootDir.path, 'justfile')).existsSync() ||
+        File(p.join(rootDir.path, 'Justfile')).existsSync() ||
+        File(p.join(rootDir.path, 'Taskfile.yml')).existsSync() ||
+        collectSourceFiles(rootDir, extensions: {'.sh'}).isNotEmpty) {
+      hints.add('shell-or-task-scripts');
+    }
+
+    // Extension-based fallback when no standard manifest was found
+    if (stacks.isEmpty) {
+      final anyFallback = _detectFallbackLanguages(rootDir);
+      if (anyFallback.isNotEmpty) {
+        stacks.addAll(anyFallback);
+        hints.add('unstandardized-layout');
+      }
     }
 
     // 5. Spec / DB / Env / Config requirements
@@ -393,6 +465,10 @@ class StackDetector {
     if (stacks.isEmpty) {
       readinessNotes.add(
         'No known tech stack manifests (pubspec.yaml, melos.yaml, package.json, pyproject.toml, go.mod, Cargo.toml, OpenAPI) were found.',
+      );
+    } else if (hints.contains('unstandardized-layout')) {
+      readinessNotes.add(
+        'Non-standard or undocumented project layout detected (${stacks.join(', ')}). Universal fallback inspection and script scanning will be applied automatically; use --ai-discover or .dev-mcp/rules.yaml to map custom routes.',
       );
     }
     if (!hasOpenApi && !hasDbFiles && !rulesFile.existsSync() && !hasMelos) {
@@ -744,6 +820,19 @@ class StackDetector {
   String _relativeDir(Directory rootDir, Directory targetDir) {
     final rel = p.relative(targetDir.path, from: rootDir.path);
     return rel.isEmpty ? '.' : rel;
+  }
+
+  List<String> _detectFallbackLanguages(Directory rootDir) {
+    final found = <String>{};
+    final cFiles = collectSourceFiles(rootDir, extensions: {'.c', '.h', '.cpp', '.hpp'});
+    if (cFiles.isNotEmpty) found.add('C/C++');
+    if (collectSourceFiles(rootDir, extensions: {'.lua'}).isNotEmpty) found.add('Lua');
+    if (collectSourceFiles(rootDir, extensions: {'.zig'}).isNotEmpty) found.add('Zig');
+    if (collectSourceFiles(rootDir, extensions: {'.swift'}).isNotEmpty) found.add('Swift');
+    if (collectSourceFiles(rootDir, extensions: {'.sh', '.ps1'}).isNotEmpty) {
+      found.add('Shell Scripts');
+    }
+    return found.toList()..sort();
   }
 
   String _safeRead(File f) {

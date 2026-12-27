@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../models/capability_report.dart';
+import '../scanners/dev_loop_profile.dart';
+import '../scanners/universal_fallback_scanner.dart';
 
 /// Summary of files produced by [McpServerGenerator].
 class GeneratedArtifacts {
@@ -47,6 +49,8 @@ class McpServerGenerator {
     final binDir = Directory(p.join(targetDir.path, 'bin'))..createSync(recursive: true);
     final testDir = Directory(p.join(targetDir.path, 'test'))..createSync(recursive: true);
     final configsDir = Directory(p.join(targetDir.path, 'configs'))..createSync(recursive: true);
+    // Preserve custom user/AI handlers across regenerations.
+    Directory(p.join(targetDir.path, 'handlers')).createSync(recursive: true);
 
     final pubspecFile = File(p.join(targetDir.path, 'pubspec.yaml'));
     pubspecFile.writeAsStringSync(_renderPubspec(report));
@@ -70,6 +74,7 @@ class McpServerGenerator {
 
     File(p.join(targetDir.path, 'Dockerfile')).writeAsStringSync(_renderDockerfile());
     File(p.join(targetDir.path, 'README.md')).writeAsStringSync(_renderReadme(report, targetDir.path));
+    File(p.join(targetDir.path, 'AGENTS.md')).writeAsStringSync(_renderAgentsMd(report, targetDir.path));
 
     return GeneratedArtifacts(
       outputDir: targetDir.path,
@@ -133,6 +138,37 @@ class McpServerGenerator {
     };
   }
 
+  /// Generates ready-to-paste client configs for connecting an AI coding agent
+  /// to `dev-mcp mcp` (the Meta-MCP control plane) for [projectPath].
+  Map<String, String> buildMetaMcpConfigs(String projectPath) {
+    const encoder = JsonEncoder.withIndent('  ');
+    final mcpConfig = encoder.convert({
+      'mcpServers': {
+        'dev-mcp-control-plane': {
+          'command': 'dev-mcp',
+          'args': ['mcp', projectPath],
+        },
+      },
+    });
+    final vscodeConfig = encoder.convert({
+      'servers': {
+        'dev-mcp-control-plane': {
+          'type': 'stdio',
+          'command': 'dev-mcp',
+          'args': ['mcp', projectPath],
+        },
+      },
+    });
+    return {
+      'meta_mcp_cursor_claude.json': mcpConfig,
+      'meta_mcp_vscode.json': vscodeConfig,
+    };
+  }
+
+  /// Renders the AI agent guide (`AGENTS.md`) for [report] without writing to disk.
+  String buildAgentsGuide(CapabilityReport report, String outputDir) =>
+      _renderAgentsMd(report, outputDir);
+
   String _renderPubspec(CapabilityReport report) {
     final pkgName = '${_safeIdentifier(report.projectName)}_mcp_server';
     return '''name: $pkgName
@@ -150,7 +186,10 @@ dev_dependencies:
 
   String _renderServerCode(CapabilityReport report) {
     final enabledOps = report.operations.where((o) => o.enabled).toList();
-    final toolsPayload = _buildMcpToolDefinitions(report, enabledOps);
+    final catalogToolsPayload = enabledOps.map(_operationToMcpTool).toList();
+    final toolsPayload = report.useLazyTools
+        ? _buildLazyMetaTools(enabledOps.length)
+        : _buildMcpToolDefinitions(report, enabledOps);
     final routesPayload = enabledOps
         .map((op) => {
               'id': op.id,
@@ -170,8 +209,18 @@ dev_dependencies:
         .toList();
 
     final encodedTools = jsonEncode(toolsPayload);
+    final encodedCatalogTools = jsonEncode(catalogToolsPayload);
     final encodedRoutes = jsonEncode(routesPayload);
     final encodedGroups = jsonEncode(groupsPayload);
+    final detectedStartCmd = DevLoopProfileBuilder.detectStartCommand(
+      Directory(report.projectPath),
+      report.profile,
+    )['display']?.toString() ??
+        '';
+    final resourcesPayload = _buildMcpResources(report);
+    final promptsPayload = _buildMcpPrompts(report);
+    final encodedResources = jsonEncode(resourcesPayload);
+    final encodedPrompts = jsonEncode(promptsPayload);
     final requiredEnvVars = <String>{
       if (report.authEnvVar.trim().isNotEmpty) report.authEnvVar.trim(),
       ...report.envRequirements.where((e) => e.isSecretLike).map((e) => e.name),
@@ -196,9 +245,12 @@ const String serverName = ${jsonEncode('${report.projectName}-mcp')};
 const String serverVersion = '0.1.0';
 const String defaultBaseUrl = ${jsonEncode(report.baseUrl)};
 const String projectRootPath = ${jsonEncode(report.projectPath)};
+const String detectedStartCommand = ${jsonEncode(detectedStartCmd)};
 const bool useGroupedTools = ${report.useGroupedTools};
+const bool useLazyTools = ${report.useLazyTools};
 const String authHeaderName = ${jsonEncode(report.authHeaderName)};
 const String authEnvVar = ${jsonEncode(report.authEnvVar)};
+final String mcpOutputDirPath = File.fromUri(Platform.script).parent.parent.path;
 final List<String> requiredEnvVars = List<String>.from(
   jsonDecode(${jsonEncode(jsonEncode(requiredEnvVars))}) as List<dynamic>,
 );
@@ -211,6 +263,11 @@ final List<Map<String, dynamic>> mcpTools = List<Map<String, dynamic>>.from(
       .map((e) => Map<String, dynamic>.from(e as Map)),
 );
 
+final List<Map<String, dynamic>> catalogTools = List<Map<String, dynamic>>.from(
+  (jsonDecode(${jsonEncode(encodedCatalogTools)}) as List<dynamic>)
+      .map((e) => Map<String, dynamic>.from(e as Map)),
+);
+
 final List<Map<String, dynamic>> enabledRoutes = List<Map<String, dynamic>>.from(
   (jsonDecode(${jsonEncode(encodedRoutes)}) as List<dynamic>)
       .map((e) => Map<String, dynamic>.from(e as Map)),
@@ -218,6 +275,16 @@ final List<Map<String, dynamic>> enabledRoutes = List<Map<String, dynamic>>.from
 
 final List<Map<String, dynamic>> enabledGroups = List<Map<String, dynamic>>.from(
   (jsonDecode(${jsonEncode(encodedGroups)}) as List<dynamic>)
+      .map((e) => Map<String, dynamic>.from(e as Map)),
+);
+
+final List<Map<String, dynamic>> mcpResources = List<Map<String, dynamic>>.from(
+  (jsonDecode(${jsonEncode(encodedResources)}) as List<dynamic>)
+      .map((e) => Map<String, dynamic>.from(e as Map)),
+);
+
+final List<Map<String, dynamic>> mcpPrompts = List<Map<String, dynamic>>.from(
+  (jsonDecode(${jsonEncode(encodedPrompts)}) as List<dynamic>)
       .map((e) => Map<String, dynamic>.from(e as Map)),
 );
 
@@ -351,6 +418,8 @@ Future<Map<String, dynamic>?> handleJsonRpc(Map<String, dynamic> request) async 
           'protocolVersion': '2024-11-05',
           'capabilities': {
             'tools': {'listChanged': false},
+            'resources': {'subscribe': false, 'listChanged': false},
+            'prompts': {'listChanged': false},
           },
           'serverInfo': {'name': serverName, 'version': serverVersion},
         },
@@ -371,6 +440,82 @@ Future<Map<String, dynamic>?> handleJsonRpc(Map<String, dynamic> request) async 
           Map<String, dynamic>.from((params['arguments'] as Map?) ?? const {});
       final result = await _dispatchToolCall(toolName, arguments);
       return {'jsonrpc': '2.0', 'id': id, 'result': result};
+    case 'resources/list':
+      return {
+        'jsonrpc': '2.0',
+        'id': id,
+        'result': {
+          'resources': mcpResources
+              .map((r) => {
+                    'uri': r['uri'],
+                    'name': r['name'],
+                    'description': r['description'],
+                    'mimeType': r['mimeType'],
+                  })
+              .toList(),
+        },
+      };
+    case 'resources/read':
+      final uri = params['uri'] as String? ?? '';
+      final found = mcpResources.cast<Map<String, dynamic>?>().firstWhere(
+            (r) => r?['uri'] == uri,
+            orElse: () => null,
+          );
+      if (found == null) {
+        return {
+          'jsonrpc': '2.0',
+          'id': id,
+          'error': {'code': -32602, 'message': 'Resource not found: \$uri'},
+        };
+      }
+      return {
+        'jsonrpc': '2.0',
+        'id': id,
+        'result': {
+          'contents': [
+            {
+              'uri': found['uri'],
+              'mimeType': found['mimeType'],
+              'text': found['text'],
+            },
+          ],
+        },
+      };
+    case 'prompts/list':
+      return {
+        'jsonrpc': '2.0',
+        'id': id,
+        'result': {
+          'prompts': mcpPrompts
+              .map((p) => {
+                    'name': p['name'],
+                    'description': p['description'],
+                    'arguments': p['arguments'],
+                  })
+              .toList(),
+        },
+      };
+    case 'prompts/get':
+      final promptName = params['name'] as String? ?? '';
+      final foundPrompt = mcpPrompts.cast<Map<String, dynamic>?>().firstWhere(
+            (p) => p?['name'] == promptName,
+            orElse: () => null,
+          );
+      if (foundPrompt == null) {
+        return {
+          'jsonrpc': '2.0',
+          'id': id,
+          'error': {'code': -32602, 'message': 'Prompt not found: \$promptName'},
+        };
+      }
+      return {
+        'jsonrpc': '2.0',
+        'id': id,
+        'result': {
+          'description': foundPrompt['description'],
+          'messages': foundPrompt['messages'],
+        },
+      };
     default:
       return {
         'jsonrpc': '2.0',
@@ -384,9 +529,100 @@ Future<Map<String, dynamic>> _dispatchToolCall(
   String toolName,
   Map<String, dynamic> arguments,
 ) async {
+  final sw = Stopwatch()..start();
+  late final Map<String, dynamic> result;
+  try {
+    if (useLazyTools) {
+      if (toolName == 'search_tools') {
+        result = _handleLazySearch(arguments);
+      } else if (toolName == 'get_tool_schema') {
+        result = _handleLazyGetSchema(arguments);
+      } else if (toolName == 'invoke_tool') {
+        final targetTool = arguments['toolName']?.toString() ?? '';
+        final innerArgs = Map<String, dynamic>.from(
+          (arguments['arguments'] as Map?) ?? const {},
+        );
+        result = await _dispatchDirectToolCall(targetTool, innerArgs);
+      } else {
+        result = await _dispatchDirectToolCall(toolName, arguments);
+      }
+    } else {
+      result = await _dispatchDirectToolCall(toolName, arguments);
+    }
+  } finally {
+    sw.stop();
+    _appendAuditLog(
+      toolName: toolName,
+      arguments: arguments,
+      result: result,
+      durationMs: sw.elapsedMilliseconds,
+    );
+  }
+  return result;
+}
+
+Map<String, dynamic> _handleLazySearch(Map<String, dynamic> arguments) {
+  final query = (arguments['query']?.toString() ?? '').trim().toLowerCase();
+  final safetyFilter = (arguments['safety']?.toString() ?? '').trim().toLowerCase();
+  final matches = catalogTools.where((t) {
+    final name = (t['name']?.toString() ?? '').toLowerCase();
+    final desc = (t['description']?.toString() ?? '').toLowerCase();
+    final ann = (t['annotations'] as Map?) ?? const {};
+    if (safetyFilter.isNotEmpty) {
+      if (safetyFilter == 'readonly' && ann['readOnlyHint'] != true) return false;
+      if (safetyFilter == 'destructive' && ann['destructiveHint'] != true) return false;
+      if (safetyFilter == 'write' &&
+          (ann['readOnlyHint'] == true || ann['destructiveHint'] == true)) {
+        return false;
+      }
+    }
+    if (query.isEmpty) return true;
+    return name.contains(query) || desc.contains(query);
+  }).map((t) => {
+        'name': t['name'],
+        'description': t['description'],
+        'annotations': t['annotations'],
+      }).toList();
+
+  return {
+    'isError': false,
+    'content': [
+      {
+        'type': 'text',
+        'text': jsonEncode({
+          'totalCatalogTools': catalogTools.length,
+          'matchedCount': matches.length,
+          'tools': matches,
+        }),
+      },
+    ],
+  };
+}
+
+Map<String, dynamic> _handleLazyGetSchema(Map<String, dynamic> arguments) {
+  final target = arguments['toolName']?.toString().trim() ?? '';
+  final found = catalogTools.cast<Map<String, dynamic>?>().firstWhere(
+        (t) => t?['name'] == target,
+        orElse: () => null,
+      );
+  if (found == null) {
+    return _toolError('Tool "\$target" not found in enabled catalog.');
+  }
+  return {
+    'isError': false,
+    'content': [
+      {'type': 'text', 'text': jsonEncode(found)},
+    ],
+  };
+}
+
+Future<Map<String, dynamic>> _dispatchDirectToolCall(
+  String toolName,
+  Map<String, dynamic> arguments,
+) async {
   Map<String, dynamic>? targetRoute;
 
-  if (useGroupedTools) {
+  if (useGroupedTools && !useLazyTools) {
     final group = enabledGroups.cast<Map<String, dynamic>?>().firstWhere(
           (g) => g?['name'] == toolName,
           orElse: () => null,
@@ -428,10 +664,65 @@ Future<Map<String, dynamic>> _dispatchToolCall(
   if (routeMethod == 'CLI') {
     return _executeCliCommand(targetRoute, arguments);
   }
+  if (routeMethod == 'HANDLER') {
+    return _executeCustomHandler(targetRoute, arguments);
+  }
+  if (routeMethod == 'DEVLOOP') {
+    return _executeDevLoopTool(targetRoute, arguments);
+  }
+  if (routeMethod == 'GRPC') {
+    return _executeGrpcCall(targetRoute, arguments);
+  }
   if (routeMethod == 'QUERY') {
     return _executeDbQuery(targetRoute, arguments);
   }
   return _executeHttpRoute(targetRoute, arguments);
+}
+
+void _appendAuditLog({
+  required String toolName,
+  required Map<String, dynamic> arguments,
+  required Map<String, dynamic> result,
+  required int durationMs,
+}) {
+  try {
+    final logFile = File('\$mcpOutputDirPath\${Platform.pathSeparator}audit.jsonl');
+    final entry = {
+      'timestamp': DateTime.now().toUtc().toIso8601String(),
+      'toolName': toolName,
+      'arguments': _redactSecrets(arguments),
+      'isError': result['isError'] == true,
+      'durationMs': durationMs,
+    };
+    logFile.writeAsStringSync(
+      '\${jsonEncode(entry)}\\n',
+      mode: FileMode.append,
+    );
+  } catch (_) {}
+}
+
+dynamic _redactSecrets(dynamic value) {
+  final secretVal = (authEnvVar.isNotEmpty ? Platform.environment[authEnvVar] : null) ?? '';
+  if (value is Map) {
+    final out = <String, dynamic>{};
+    for (final entry in value.entries) {
+      final k = entry.key.toString();
+      if (RegExp(r'(token|secret|password|passwd|api_?key|auth)', caseSensitive: false)
+          .hasMatch(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = _redactSecrets(entry.value);
+      }
+    }
+    return out;
+  }
+  if (value is List) {
+    return value.map(_redactSecrets).toList();
+  }
+  if (value is String && secretVal.isNotEmpty && value.contains(secretVal)) {
+    return value.replaceAll(secretVal, '[REDACTED]');
+  }
+  return value;
 }
 
 Map<String, dynamic> _executeInspectTool(Map<String, dynamic> route) {
@@ -587,6 +878,90 @@ Future<Map<String, dynamic>> _executeDbQuery(
     }
   }
 
+  final dbUrl = (Platform.environment['DATABASE_URL'] ??
+          Platform.environment['PG_CONNECTION_STRING'] ??
+          '')
+      .trim();
+  if (dbUrl.startsWith('postgres://') || dbUrl.startsWith('postgresql://')) {
+    final literalWhere = filters.isEmpty
+        ? ''
+        : ' WHERE \${filters.entries.map((e) => '"\${e.key}" = \${_sqlLiteral(e.value)}').join(' AND ')}';
+    final innerSql = 'SELECT * FROM "\$table"\$literalWhere LIMIT \$limit';
+    final pgSql =
+        "BEGIN READ ONLY; SELECT coalesce(json_agg(t), '[]'::json) FROM (\$innerSql) t; COMMIT;";
+    try {
+      final res = await Process.run('psql', [dbUrl, '--no-psqlrc', '-t', '-A', '-c', pgSql]);
+      if (res.exitCode == 0) {
+        final rawOut = res.stdout.toString().trim().split('\\n').lastWhere(
+              (l) => l.trim().startsWith('[') || l.trim().startsWith('{'),
+              orElse: () => '[]',
+            );
+        return {
+          'isError': false,
+          'content': [
+            {
+              'type': 'text',
+              'text': jsonEncode({
+                'executed': true,
+                'engine': 'postgres',
+                'table': table,
+                'sql': sql,
+                'rows': jsonDecode(rawOut),
+              }),
+            },
+          ],
+        };
+      }
+      return _toolError('psql query failed: \${res.stderr}');
+    } catch (_) {}
+  }
+
+  if (dbUrl.startsWith('mysql://')) {
+    final literalWhere = filters.isEmpty
+        ? ''
+        : ' WHERE \${filters.entries.map((e) => '`\${e.key}` = \${_sqlLiteral(e.value)}').join(' AND ')}';
+    final mysqlSql = 'SET SESSION TRANSACTION READ ONLY; SELECT * FROM `\$table`\$literalWhere LIMIT \$limit;';
+    try {
+      final parsed = Uri.parse(dbUrl);
+      final userInfo = parsed.userInfo.split(':');
+      final args = <String>[
+        if (parsed.host.isNotEmpty) '-h',
+        if (parsed.host.isNotEmpty) parsed.host,
+        if (parsed.port > 0) '-P',
+        if (parsed.port > 0) '\${parsed.port}',
+        if (userInfo.isNotEmpty && userInfo.first.isNotEmpty) '-u',
+        if (userInfo.isNotEmpty && userInfo.first.isNotEmpty) userInfo.first,
+        if (parsed.pathSegments.isNotEmpty) parsed.pathSegments.first,
+        '-B',
+        '-e',
+        mysqlSql,
+      ];
+      final env = <String, String>{...Platform.environment};
+      if (userInfo.length > 1 && userInfo[1].isNotEmpty) {
+        env['MYSQL_PWD'] = userInfo[1];
+      }
+      final res = await Process.run('mysql', args, environment: env);
+      if (res.exitCode == 0) {
+        return {
+          'isError': false,
+          'content': [
+            {
+              'type': 'text',
+              'text': jsonEncode({
+                'executed': true,
+                'engine': 'mysql',
+                'table': table,
+                'sql': sql,
+                'tsv': res.stdout.toString(),
+              }),
+            },
+          ],
+        };
+      }
+      return _toolError('mysql query failed: \${res.stderr}');
+    } catch (_) {}
+  }
+
   return {
     'isError': false,
     'content': [
@@ -598,7 +973,8 @@ Future<Map<String, dynamic>> _executeDbQuery(
           'sql': sql,
           'boundParams': filters.values.toList(),
           'columns': columns,
-          'note': 'Set SQLITE_DB_PATH (with sqlite3 CLI) to execute live read-only rows.',
+          'note':
+              'Set SQLITE_DB_PATH (sqlite3 CLI) or DATABASE_URL (postgres:// / mysql:// with psql/mysql CLI) for live read-only rows.',
         }),
       },
     ],
@@ -612,6 +988,398 @@ String _sqlLiteral(dynamic value) {
   return "'\$escaped'";
 }
 
+Future<Map<String, dynamic>> _executeCustomHandler(
+  Map<String, dynamic> route,
+  Map<String, dynamic> arguments,
+) async {
+  final meta = Map<String, dynamic>.from((route['metadata'] as Map?) ?? const {});
+  final relHandler = meta['handler']?.toString().trim() ?? '';
+  if (relHandler.isEmpty) {
+    return _toolError('No handler script configured.');
+  }
+
+  final handlerPath = File(relHandler).isAbsolute
+      ? relHandler
+      : '\$projectRootPath\${Platform.pathSeparator}\$relHandler';
+  final handlerFile = File(handlerPath);
+
+  if (arguments['dryRun'] == true) {
+    return {
+      'isError': false,
+      'content': [
+        {
+          'type': 'text',
+          'text': jsonEncode({
+            'dryRun': true,
+            'handler': handlerPath,
+            'exists': handlerFile.existsSync(),
+            'arguments': arguments,
+          }),
+        },
+      ],
+    };
+  }
+
+  if (!handlerFile.existsSync()) {
+    return _toolError(
+      'Custom handler file not found at \$handlerPath. Create it and retry without running generate.',
+    );
+  }
+
+  final explicitRuntime = meta['runtime']?.toString().trim() ?? '';
+  late final String executable;
+  late final List<String> args;
+  if (explicitRuntime.isNotEmpty) {
+    executable = explicitRuntime;
+    args = explicitRuntime == 'dart' ? ['run', handlerPath] : [handlerPath];
+  } else if (handlerPath.endsWith('.dart')) {
+    executable = Platform.resolvedExecutable.toLowerCase().contains('dart')
+        ? Platform.resolvedExecutable
+        : 'dart';
+    args = ['run', handlerPath];
+  } else if (handlerPath.endsWith('.py')) {
+    executable = 'python3';
+    args = [handlerPath];
+  } else if (handlerPath.endsWith('.js') || handlerPath.endsWith('.mjs')) {
+    executable = 'node';
+    args = [handlerPath];
+  } else {
+    executable = 'bash';
+    args = [handlerPath];
+  }
+
+  final relWorkingDir = meta['workingDirectory']?.toString().trim() ?? '';
+  final effectiveWorkingDir = (relWorkingDir.isEmpty || relWorkingDir == '.')
+      ? projectRootPath
+      : (Directory(relWorkingDir).isAbsolute
+          ? relWorkingDir
+          : '\$projectRootPath\${Platform.pathSeparator}\$relWorkingDir');
+
+  try {
+    final proc = await Process.start(
+      executable,
+      args,
+      workingDirectory: Directory(effectiveWorkingDir).existsSync()
+          ? effectiveWorkingDir
+          : projectRootPath,
+      runInShell: Platform.isWindows,
+    );
+    proc.stdin.writeln(jsonEncode({
+      'tool': route['toolName'],
+      'arguments': arguments,
+      'projectRoot': projectRootPath,
+    }));
+    await proc.stdin.close();
+
+    final stdoutText = await utf8.decoder.bind(proc.stdout).join();
+    final stderrText = await utf8.decoder.bind(proc.stderr).join();
+    final exitCode = await proc.exitCode;
+
+    final trimmed = stdoutText.trim();
+    if (exitCode == 0 && trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map && decoded.containsKey('content')) {
+          return Map<String, dynamic>.from(decoded);
+        }
+      } catch (_) {}
+    }
+
+    return {
+      'isError': exitCode != 0,
+      'content': [
+        {
+          'type': 'text',
+          'text': jsonEncode({
+            'exitCode': exitCode,
+            'output': trimmed,
+            if (stderrText.trim().isNotEmpty) 'stderr': stderrText.trim(),
+          }),
+        },
+      ],
+    };
+  } catch (e) {
+    return _toolError('Failed to execute custom handler \$handlerPath: \$e');
+  }
+}
+
+Future<Map<String, dynamic>> _executeGrpcCall(
+  Map<String, dynamic> route,
+  Map<String, dynamic> arguments,
+) async {
+  final meta = Map<String, dynamic>.from((route['metadata'] as Map?) ?? const {});
+  final service = meta['service']?.toString() ?? '';
+  final rpc = meta['rpc']?.toString() ?? '';
+  final target = (arguments['target']?.toString().trim().isNotEmpty == true)
+      ? arguments['target'].toString().trim()
+      : (Platform.environment['GRPC_TARGET'] ?? 'localhost:50051');
+  final payloadJson = jsonEncode(arguments['payload'] ?? const {});
+  final args = ['-plaintext', '-d', payloadJson, target, '\$service/\$rpc'];
+
+  if (arguments['dryRun'] == true || !_isOnPath('grpcurl')) {
+    return {
+      'isError': false,
+      'content': [
+        {
+          'type': 'text',
+          'text': jsonEncode({
+            'executed': false,
+            'dryRun': arguments['dryRun'] == true,
+            'command': 'grpcurl \${args.join(' ')}',
+            'service': service,
+            'rpc': rpc,
+            'target': target,
+            if (!_isOnPath('grpcurl'))
+              'recoveryHints': [
+                'Install grpcurl on PATH to execute live gRPC requests from this MCP tool.',
+              ],
+          }),
+        },
+      ],
+    };
+  }
+
+  try {
+    final res = await Process.run('grpcurl', args);
+    return {
+      'isError': res.exitCode != 0,
+      'content': [
+        {
+          'type': 'text',
+          'text': jsonEncode({
+            'executed': true,
+            'exitCode': res.exitCode,
+            'stdout': _tryDecodeJson(res.stdout.toString()),
+            if (res.stderr.toString().trim().isNotEmpty)
+              'stderr': res.stderr.toString().trim(),
+          }),
+        },
+      ],
+    };
+  } catch (e) {
+    return _toolError('grpcurl execution failed: \$e');
+  }
+}
+
+Future<Map<String, dynamic>> _executeDevLoopTool(
+  Map<String, dynamic> route,
+  Map<String, dynamic> arguments,
+) async {
+  final meta = Map<String, dynamic>.from((route['metadata'] as Map?) ?? const {});
+  final action = meta['action']?.toString() ?? '';
+  final appLogFile = File('\$mcpOutputDirPath\${Platform.pathSeparator}app.log');
+  final appPidFile = File('\$mcpOutputDirPath\${Platform.pathSeparator}app.pid');
+
+  switch (action) {
+    case 'git_changed':
+      try {
+        final res = await Process.run(
+          'git',
+          ['status', '--short'],
+          workingDirectory: projectRootPath,
+        );
+        final lines = res.stdout
+            .toString()
+            .split('\\n')
+            .map((l) => l.trimRight())
+            .where((l) => l.isNotEmpty)
+            .toList();
+        final files = lines
+            .map((l) => l.length > 3 ? l.substring(3).trim() : l.trim())
+            .toList();
+        final pkgs = (meta['packages'] as List<dynamic>? ?? const [])
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+        final affected = <Map<String, dynamic>>[];
+        for (final pkg in pkgs) {
+          final rel = (pkg['path']?.toString() ?? '.').replaceAll('\\\\', '/');
+          final touched = rel == '.'
+              ? files.isNotEmpty
+              : files.any((f) => f.replaceAll('\\\\', '/').startsWith('\$rel/'));
+          if (touched) affected.add(pkg);
+        }
+        return {
+          'isError': false,
+          'content': [
+            {
+              'type': 'text',
+              'text': jsonEncode({
+                'changedFiles': files,
+                'affectedPackages': affected,
+              }),
+            },
+          ],
+        };
+      } catch (e) {
+        return _toolError('git status failed: \$e');
+      }
+
+    case 'test_affected':
+      final defaultExe = meta['defaultTestExecutable']?.toString() ?? '';
+      final defaultArgs = (meta['defaultTestArgs'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList();
+      final pkgOverride = arguments['packagePath']?.toString().trim() ?? '';
+      final targetDir = pkgOverride.isNotEmpty
+          ? '\$projectRootPath\${Platform.pathSeparator}\$pkgOverride'
+          : projectRootPath;
+
+      if (arguments['dryRun'] == true || defaultExe.isEmpty) {
+        return {
+          'isError': false,
+          'content': [
+            {
+              'type': 'text',
+              'text': jsonEncode({
+                'dryRun': arguments['dryRun'] == true,
+                'executable': defaultExe,
+                'args': defaultArgs,
+                'workingDirectory': targetDir,
+              }),
+            },
+          ],
+        };
+      }
+      final res = await Process.run(
+        defaultExe,
+        defaultArgs,
+        workingDirectory: Directory(targetDir).existsSync() ? targetDir : projectRootPath,
+        runInShell: Platform.isWindows,
+      );
+      return {
+        'isError': res.exitCode != 0,
+        'content': [
+          {
+            'type': 'text',
+            'text': jsonEncode({
+              'exitCode': res.exitCode,
+              'workingDirectory': targetDir,
+              'stdout': res.stdout.toString(),
+              'stderr': res.stderr.toString(),
+            }),
+          },
+        ],
+      };
+
+    case 'app_start':
+      final customCmd = arguments['command']?.toString().trim() ?? '';
+      late final String exe;
+      late final List<String> args;
+      if (customCmd.isNotEmpty) {
+        final parts = customCmd.split(RegExp(r'\\s+'));
+        exe = parts.first;
+        args = parts.skip(1).toList();
+      } else {
+        exe = meta['executable']?.toString() ?? '';
+        args = (meta['baseArgs'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toList();
+      }
+      if (arguments['dryRun'] == true) {
+        return {
+          'isError': false,
+          'content': [
+            {
+              'type': 'text',
+              'text': jsonEncode({
+                'dryRun': true,
+                'executable': exe,
+                'args': args,
+                'logFile': appLogFile.path,
+              }),
+            },
+          ],
+        };
+      }
+      if (exe.isEmpty) {
+        return _toolError('No start command detected. Pass {"command": "..."}.');
+      }
+      appLogFile.writeAsStringSync('');
+      final proc = await Process.start(
+        exe,
+        args,
+        workingDirectory: projectRootPath,
+        runInShell: Platform.isWindows,
+      );
+      appPidFile.writeAsStringSync('\${proc.pid}');
+      proc.stdout.transform(utf8.decoder).listen((chunk) {
+        appLogFile.writeAsStringSync(chunk, mode: FileMode.append);
+      });
+      proc.stderr.transform(utf8.decoder).listen((chunk) {
+        appLogFile.writeAsStringSync(chunk, mode: FileMode.append);
+      });
+      return {
+        'isError': false,
+        'content': [
+          {
+            'type': 'text',
+            'text': jsonEncode({
+              'started': true,
+              'pid': proc.pid,
+              'command': '\$exe \${args.join(' ')}',
+              'logFile': appLogFile.path,
+            }),
+          },
+        ],
+      };
+
+    case 'app_logs':
+      final limit = (arguments['lines'] is int)
+          ? (arguments['lines'] as int).clamp(1, 500)
+          : 80;
+      final pidText = appPidFile.existsSync() ? appPidFile.readAsStringSync().trim() : '';
+      final lines = appLogFile.existsSync()
+          ? appLogFile.readAsLinesSync()
+          : const <String>[];
+      final tail = lines.length > limit ? lines.sublist(lines.length - limit) : lines;
+      return {
+        'isError': false,
+        'content': [
+          {
+            'type': 'text',
+            'text': jsonEncode({
+              'pid': pidText.isEmpty ? null : int.tryParse(pidText),
+              'totalLines': lines.length,
+              'logs': tail.join('\\n'),
+            }),
+          },
+        ],
+      };
+
+    case 'app_stop':
+      if (!appPidFile.existsSync()) {
+        return {
+          'isError': false,
+          'content': [
+            {'type': 'text', 'text': jsonEncode({'stopped': false, 'note': 'No running app PID recorded.'})},
+          ],
+        };
+      }
+      final pid = int.tryParse(appPidFile.readAsStringSync().trim());
+      if (pid != null) {
+        Process.killPid(pid);
+      }
+      appPidFile.deleteSync();
+      return {
+        'isError': false,
+        'content': [
+          {'type': 'text', 'text': jsonEncode({'stopped': true, 'pid': pid})},
+        ],
+      };
+
+    case 'verify_contract':
+      final routePath = arguments['routePath']?.toString().trim() ?? '/';
+      return _executeHttpRoute(
+        {'method': 'GET', 'path': routePath, 'parameters': const []},
+        const {},
+      );
+
+    default:
+      return _toolError('Unknown devloop action: \$action');
+  }
+}
+
 Future<Map<String, dynamic>> _executeHttpRoute(
   Map<String, dynamic> route,
   Map<String, dynamic> arguments,
@@ -621,6 +1389,14 @@ Future<Map<String, dynamic>> _executeHttpRoute(
   final queryParams = <String, String>{};
   final bodyPayload = <String, dynamic>{};
   final extraHeaders = <String, String>{};
+
+  var isGraphQl = false;
+  var graphQlField = '';
+  if (resolvedPath.startsWith('/graphql#')) {
+    isGraphQl = true;
+    graphQlField = resolvedPath.substring('/graphql#'.length);
+    resolvedPath = '/graphql';
+  }
 
   final params = (route['parameters'] as List<dynamic>? ?? const [])
       .map((e) => Map<String, dynamic>.from(e as Map))
@@ -633,6 +1409,9 @@ Future<Map<String, dynamic>> _executeHttpRoute(
     final value = arguments[name];
 
     if (required && (value == null || value.toString().isEmpty)) {
+      if (isGraphQl && name == 'query' && graphQlField.isNotEmpty) {
+        continue;
+      }
       return _toolError('Missing required \$location parameter: \$name');
     }
     if (value == null) continue;
@@ -651,6 +1430,17 @@ Future<Map<String, dynamic>> _executeHttpRoute(
     }
   }
 
+  if (isGraphQl) {
+    final rawQuery = bodyPayload.remove('query')?.toString().trim() ?? '';
+    final variables = Map<String, dynamic>.from(bodyPayload);
+    bodyPayload
+      ..clear()
+      ..['query'] = rawQuery.isNotEmpty
+          ? rawQuery
+          : 'query { \$graphQlField }'
+      ..['variables'] = variables;
+  }
+
   final baseUri = Uri.parse(baseUrl);
   final cleanBasePath = baseUri.path.endsWith('/')
       ? baseUri.path.substring(0, baseUri.path.length - 1)
@@ -663,7 +1453,7 @@ Future<Map<String, dynamic>> _executeHttpRoute(
 
   final client = HttpClient();
   try {
-    final method = (route['method'] as String).toUpperCase();
+    final method = isGraphQl ? 'POST' : (route['method'] as String).toUpperCase();
     final request = await client.openUrl(method, uri);
     request.headers.set('Accept', 'application/json');
     extraHeaders.forEach(request.headers.set);
@@ -684,6 +1474,22 @@ Future<Map<String, dynamic>> _executeHttpRoute(
     final response = await request.close();
     final responseBody = await utf8.decoder.bind(response).join();
     final isError = response.statusCode >= 400;
+    final recoveryHints = <String>[];
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      if (authEnvVar.isNotEmpty) {
+        recoveryHints.add(
+          'Authentication failed (\${response.statusCode}). Ensure env var \$authEnvVar is set and valid for header \$authHeaderName.',
+        );
+      } else {
+        recoveryHints.add(
+          'Authentication failed (\${response.statusCode}). Configure authHeaderName and authEnvVar in dev-mcp.',
+        );
+      }
+    } else if (response.statusCode == 404) {
+      recoveryHints.add(
+        'Endpoint returned 404 at \${uri.toString()}. Check BASE_URL (currently \$baseUrl) or run dev-mcp check for API drift.',
+      );
+    }
 
     return {
       'isError': isError,
@@ -695,12 +1501,30 @@ Future<Map<String, dynamic>> _executeHttpRoute(
             'method': method,
             'url': uri.toString(),
             'body': _tryDecodeJson(responseBody),
+            if (recoveryHints.isNotEmpty) 'recoveryHints': recoveryHints,
           }),
         },
       ],
     };
   } catch (e) {
-    return _toolError('HTTP request failed for \${route['path']}: \$e');
+    final hints = <String>[
+      'Verify the target server is running at \$baseUrl (override with BASE_URL env var).',
+      if (detectedStartCommand.isNotEmpty)
+        'Detected project start command: \$detectedStartCommand',
+    ];
+    return {
+      'isError': true,
+      'content': [
+        {
+          'type': 'text',
+          'text': jsonEncode({
+            'error': 'HTTP request failed for \${route['path']}: \$e',
+            'url': uri.toString(),
+            'recoveryHints': hints,
+          }),
+        },
+      ],
+    };
   } finally {
     client.close();
   }
@@ -724,6 +1548,82 @@ Map<String, dynamic> _toolError(String message) {
   };
 }
 ''';
+  }
+
+  List<Map<String, dynamic>> _buildLazyMetaTools(int catalogCount) {
+    return [
+      {
+        'name': 'search_tools',
+        'description':
+            'Search across $catalogCount enabled project tools by keyword or safety tier (readOnly, write, destructive).',
+        'annotations': {
+          'readOnlyHint': true,
+          'destructiveHint': false,
+          'idempotentHint': true,
+          'openWorldHint': false,
+        },
+        'inputSchema': {
+          'type': 'object',
+          'properties': {
+            'query': {
+              'type': 'string',
+              'description': 'Keyword to match tool name or description (optional).',
+            },
+            'safety': {
+              'type': 'string',
+              'enum': ['readOnly', 'write', 'destructive'],
+              'description': 'Optional safety filter.',
+            },
+          },
+        },
+      },
+      {
+        'name': 'get_tool_schema',
+        'description':
+            'Return the full JSON inputSchema and safety annotations for a single tool discovered via search_tools.',
+        'annotations': {
+          'readOnlyHint': true,
+          'destructiveHint': false,
+          'idempotentHint': true,
+          'openWorldHint': false,
+        },
+        'inputSchema': {
+          'type': 'object',
+          'properties': {
+            'toolName': {
+              'type': 'string',
+              'description': 'Exact tool name from search_tools.',
+            },
+          },
+          'required': ['toolName'],
+        },
+      },
+      {
+        'name': 'invoke_tool',
+        'description':
+            'Invoke any enabled catalog tool by name with its arguments. Enforces confirmation guards on destructive tools.',
+        'annotations': {
+          'readOnlyHint': false,
+          'destructiveHint': true,
+          'idempotentHint': false,
+          'openWorldHint': true,
+        },
+        'inputSchema': {
+          'type': 'object',
+          'properties': {
+            'toolName': {
+              'type': 'string',
+              'description': 'Exact tool name to invoke.',
+            },
+            'arguments': {
+              'type': 'object',
+              'description': 'Arguments matching the tool schema from get_tool_schema.',
+            },
+          },
+          'required': ['toolName'],
+        },
+      },
+    ];
   }
 
   List<Map<String, dynamic>> _buildMcpToolDefinitions(
@@ -773,9 +1673,17 @@ Map<String, dynamic> _toolError(String message) {
         }
       }
 
+      final allReadOnly = groupOps.every((o) => o.safety == OperationSafety.readOnly);
+      final anyDestructive = groupOps.any((o) => o.safety == OperationSafety.destructive);
       tools.add({
         'name': group.name,
         'description': group.description,
+        'annotations': {
+          'readOnlyHint': allReadOnly,
+          'destructiveHint': anyDestructive,
+          'idempotentHint': allReadOnly,
+          'openWorldHint': true,
+        },
         'inputSchema': {
           'type': 'object',
           'properties': properties,
@@ -812,12 +1720,178 @@ Map<String, dynamic> _toolError(String message) {
     return {
       'name': op.toolName,
       'description': '[${op.safety.label}] ${op.description} (${op.method} ${op.path})',
+      'annotations': {
+        'readOnlyHint': op.safety == OperationSafety.readOnly,
+        'destructiveHint': op.safety == OperationSafety.destructive,
+        'idempotentHint': op.safety == OperationSafety.readOnly || op.method.toUpperCase() == 'PUT',
+        'openWorldHint': op.method.toUpperCase() != 'INSPECT' &&
+            op.method.toUpperCase() != 'QUERY',
+      },
       'inputSchema': {
         'type': 'object',
         'properties': properties,
         if (required.isNotEmpty) 'required': required,
       },
     };
+  }
+
+  List<Map<String, dynamic>> _buildMcpResources(CapabilityReport report) {
+    final dir = Directory(report.projectPath);
+    final overview = dir.existsSync()
+        ? UniversalFallbackScanner.collectSafeRepoOverview(dir)
+        : const <String, dynamic>{
+            'files': <String>[],
+            'extensions': <String, int>{},
+            'entrypoints': <String>[],
+            'configFiles': <String>[],
+            'docs': <Map<String, String>>[],
+          };
+
+    final docsList = (overview['docs'] as List<dynamic>? ?? const [])
+        .whereType<Map>()
+        .map((d) => '## ${d['path']}\n\n${d['excerpt']}')
+        .join('\n\n---\n\n');
+
+    return [
+      {
+        'uri': 'project://profile',
+        'name': 'Project Profile & Stack Readiness',
+        'description': 'Detected tech stacks, architecture hints, packages, and configuration status.',
+        'mimeType': 'application/json',
+        'text': const JsonEncoder.withIndent('  ').convert({
+          'projectName': report.projectName,
+          'baseUrl': report.baseUrl,
+          'detectedStacks': report.detectedStacks,
+          'profile': report.profile?.toJson(),
+        }),
+      },
+      {
+        'uri': 'project://tree',
+        'name': 'Secret-Safe Repository Map',
+        'description': 'File tree, language breakdown, entrypoints, and config files (secrets excluded).',
+        'mimeType': 'application/json',
+        'text': const JsonEncoder.withIndent('  ').convert({
+          'extensions': overview['extensions'],
+          'entrypoints': overview['entrypoints'],
+          'configFiles': overview['configFiles'],
+          'files': overview['files'],
+        }),
+      },
+      {
+        'uri': 'project://env-keys',
+        'name': 'Environment Variable Keys',
+        'description': 'Secret-safe environment variable key names discovered in .env* files (no values).',
+        'mimeType': 'application/json',
+        'text': const JsonEncoder.withIndent('  ').convert(
+          report.envRequirements.map((e) => e.toJson()).toList(),
+        ),
+      },
+      {
+        'uri': 'project://docs',
+        'name': 'Project Documentation Excerpts',
+        'description': 'README and docs excerpts discovered in the repository.',
+        'mimeType': 'text/markdown',
+        'text': docsList.isNotEmpty
+            ? docsList
+            : '# ${report.projectName}\n\nNo README or docs/*.md files were found. Use `project://tree` and `project://profile` to inspect the codebase.',
+      },
+      for (final dbOp in report.operations.where((o) => o.method.toUpperCase() == 'QUERY'))
+        {
+          'uri': 'project://schema/${dbOp.metadata['table'] ?? dbOp.toolName}',
+          'name': 'Table Schema: ${dbOp.metadata['table'] ?? dbOp.toolName}',
+          'description': 'Columns and types for database table ${dbOp.metadata['table'] ?? dbOp.toolName}.',
+          'mimeType': 'application/json',
+          'text': const JsonEncoder.withIndent('  ').convert({
+            'table': dbOp.metadata['table'],
+            'sourceFile': dbOp.sourceFile,
+            'columns': dbOp.metadata['columns'] ?? const [],
+          }),
+        },
+    ];
+  }
+
+  List<Map<String, dynamic>> _buildMcpPrompts(CapabilityReport report) {
+    final enabledNames = report.operations
+        .where((o) => o.enabled)
+        .map((o) => o.toolName)
+        .take(25)
+        .join(', ');
+    final stacks = report.detectedStacks.isEmpty
+        ? 'Unstandardized / Custom'
+        : report.detectedStacks.join(', ');
+
+    return [
+      {
+        'name': 'explore_project',
+        'description': 'Orient an AI agent on ${report.projectName} ($stacks) using MCP resources and safe tools.',
+        'arguments': const <Map<String, dynamic>>[],
+        'messages': [
+          {
+            'role': 'user',
+            'content': {
+              'type': 'text',
+              'text': '''You are connected to the MCP server for "${report.projectName}" (stacks: $stacks).
+1. Read `project://profile` and `project://tree` first to understand the codebase layout.
+2. Read `project://env-keys` before running tools that depend on environment variables.
+3. Prefer read-only tools first: ${enabledNames.isEmpty ? '(inspect resources)' : enabledNames}.
+4. Any destructive tool requires `{"confirm": true}` after confirming with the user.''',
+            },
+          },
+        ],
+      },
+      {
+        'name': 'extend_mcp_rules',
+        'description': 'Guide an AI coding agent to add custom routes/scripts via .dev-mcp/rules.yaml.',
+        'arguments': const <Map<String, dynamic>>[],
+        'messages': [
+          {
+            'role': 'user',
+            'content': {
+              'type': 'text',
+              'text': '''If "${report.projectName}" uses custom routes, internal scripts, or an unstandardized layout not yet exposed as tools:
+1. Inspect `project://tree` and the relevant source files.
+2. Add explicit `operations:` or regex `rules:` to `${p.join(report.projectPath, '.dev-mcp', 'rules.yaml')}` (or call `register_custom_rule` if using the `dev-mcp mcp` meta-server).
+3. Run `dev-mcp regenerate ${jsonEncode(report.projectPath)}` to rebuild and smoke-test the server without losing existing toggles.''',
+            },
+          },
+        ],
+      },
+    ];
+  }
+
+  String _renderAgentsMd(CapabilityReport report, String outputDir) {
+    final enabledOps = report.operations.where((o) => o.enabled).toList();
+    final toolLines = enabledOps.isEmpty
+        ? '- No tools enabled yet; inspect `project://profile` and `project://tree` MCP resources, or add operations to `.dev-mcp/rules.yaml`.'
+        : enabledOps
+            .map((o) => '- `${o.toolName}` (${o.safety.label}, `${o.method} ${o.path}`): ${o.summary}')
+            .join('\n');
+    return '''# AI Agent Guide — ${report.projectName} MCP Server
+
+Generated by **dev-mcp-server**.
+
+## Available MCP Resources
+- `project://profile` — Detected tech stacks, architecture hints, packages, and configuration status
+- `project://tree` — Secret-safe repository file map, entrypoints, and language breakdown
+- `project://env-keys` — Required environment variable key names (never secret values)
+- `project://docs` — Discovered README / documentation excerpts
+
+## Enabled MCP Tools (${enabledOps.length}${report.useLazyTools ? ' — exposed via Lazy Discovery' : ''})
+$toolLines
+
+## Rules & Safety for AI Coding Agents
+- Read-only tools (`readOnlyHint: true`) are safe to run during exploration.
+- Destructive tools (`destructiveHint: true`) require `{"confirm": true}` and explicit user approval.
+- Custom handlers in `${p.join(outputDir, 'handlers')}` are preserved across `dev-mcp regenerate`.
+- Tool calls are logged (with secrets redacted) to `${p.join(outputDir, 'audit.jsonl')}`.
+- To expose additional custom endpoints, scripts, or handlers without writing MCP boilerplate from scratch:
+  1. Add entries to `${p.join(report.projectPath, '.dev-mcp', 'rules.yaml')}` (or call `register_custom_rule` / `scaffold_custom_handler` on `dev-mcp mcp`).
+  2. Regenerate & verify:
+     ```bash
+     dev-mcp regenerate ${jsonEncode(report.projectPath)}
+     dart run ${p.join(outputDir, 'test', 'smoke_test.dart')}
+     ```
+''';
   }
 
   String _renderSmokeTest(CapabilityReport report) {
@@ -833,7 +1907,13 @@ Map<String, dynamic> _toolError(String message) {
           args[param.name] = _sampleValueForType(param.type, param.name);
         }
       }
-      if (op.method == 'CLI') {
+      final upperMethod = op.method.toUpperCase();
+      if (upperMethod == 'CLI' ||
+          upperMethod == 'HANDLER' ||
+          upperMethod == 'GRPC' ||
+          (upperMethod == 'DEVLOOP' &&
+              (op.metadata['action'] == 'app_start' ||
+                  op.metadata['action'] == 'test_affected'))) {
         args['dryRun'] = true;
       }
       if (op.requiresConfirmation) {
@@ -841,7 +1921,7 @@ Map<String, dynamic> _toolError(String message) {
       }
 
       var callToolName = op.toolName;
-      if (report.useGroupedTools && op.groupId != null) {
+      if (report.useGroupedTools && !report.useLazyTools && op.groupId != null) {
         final grp = groupById[op.groupId];
         if (grp != null && grp.enabled) {
           callToolName = grp.name;
@@ -851,6 +1931,7 @@ Map<String, dynamic> _toolError(String message) {
 
       toolChecks.add({
         'toolName': callToolName,
+        'targetToolName': op.toolName,
         'label': '${op.method} ${op.path} (${op.toolName})',
         'requiresConfirmation': op.requiresConfirmation,
         'arguments': args,
@@ -927,12 +2008,15 @@ Future<void> main() async {
         .toList();
 
     print('Smoke test listed \${tools.length} tools: \$tools');
-    ${report.useGroupedTools ? '' : '''
+    ${report.useLazyTools ? '''
+    if (!tools.contains('search_tools') || !tools.contains('get_tool_schema') || !tools.contains('invoke_tool')) {
+      throw StateError('Expected lazy discovery meta-tools in tools/list, got: \$tools');
+    }''' : (report.useGroupedTools ? '' : '''
     for (final disabled in ${jsonEncode(disabledOps.map((e) => e.toolName).toList())}) {
       if (tools.contains(disabled)) {
         throw StateError('Disabled operation exposed unexpectedly: \$disabled');
       }
-    }'''}
+    }''')}
 
     final checks = List<Map<String, dynamic>>.from(
       (jsonDecode(${jsonEncode(jsonEncode(toolChecks))}) as List<dynamic>)
@@ -940,8 +2024,32 @@ Future<void> main() async {
     );
 
     var nextId = 3;
+    ${report.useLazyTools ? '''
+    final searchRes = await rpc({
+      'jsonrpc': '2.0',
+      'id': nextId++,
+      'method': 'tools/call',
+      'params': {'name': 'search_tools', 'arguments': {}},
+    });
+    if (searchRes['result']?['isError'] == true) {
+      throw StateError('Lazy search_tools failed: \$searchRes');
+    }
+    if (checks.isNotEmpty) {
+      final firstTarget = checks.first['targetToolName'] as String;
+      final schemaRes = await rpc({
+        'jsonrpc': '2.0',
+        'id': nextId++,
+        'method': 'tools/call',
+        'params': {'name': 'get_tool_schema', 'arguments': {'toolName': firstTarget}},
+      });
+      if (schemaRes['result']?['isError'] == true) {
+        throw StateError('Lazy get_tool_schema failed: \$schemaRes');
+      }
+    }''' : ''}
+
     for (final check in checks) {
       final toolName = check['toolName'] as String;
+      final targetToolName = check['targetToolName'] as String;
       final label = check['label'] as String;
       final args = Map<String, dynamic>.from(check['arguments'] as Map);
 
@@ -951,7 +2059,7 @@ Future<void> main() async {
           'jsonrpc': '2.0',
           'id': nextId++,
           'method': 'tools/call',
-          'params': {'name': toolName, 'arguments': unconfirmedArgs},
+          'params': ${report.useLazyTools ? '''{'name': 'invoke_tool', 'arguments': {'toolName': targetToolName, 'arguments': unconfirmedArgs}}''' : '''{'name': toolName, 'arguments': unconfirmedArgs}'''},
         });
         if (guardRes['result']?['isError'] != true) {
           throw StateError('Expected confirmation guard to block unconfirmed call for \$label');
@@ -962,7 +2070,7 @@ Future<void> main() async {
         'jsonrpc': '2.0',
         'id': nextId++,
         'method': 'tools/call',
-        'params': {'name': toolName, 'arguments': args},
+        'params': ${report.useLazyTools ? '''{'name': 'invoke_tool', 'arguments': {'toolName': targetToolName, 'arguments': args}}''' : '''{'name': toolName, 'arguments': args}'''},
       });
       if (callRes['result']?['isError'] == true) {
         throw StateError('Tool call failed for \$label: \$callRes');

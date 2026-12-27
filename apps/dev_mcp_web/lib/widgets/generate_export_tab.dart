@@ -13,6 +13,8 @@ class GenerateExportTab extends StatefulWidget {
     required this.report,
     required this.outputDir,
     required this.clientConfigs,
+    this.metaMcpConfigs = const {},
+    this.agentsGuide = '',
     required this.onReportChanged,
     required this.onStateUpdated,
   });
@@ -21,6 +23,8 @@ class GenerateExportTab extends StatefulWidget {
   final CapabilityReport report;
   final String outputDir;
   final Map<String, String> clientConfigs;
+  final Map<String, String> metaMcpConfigs;
+  final String agentsGuide;
   final ValueChanged<CapabilityReport> onReportChanged;
   final ValueChanged<StudioState> onStateUpdated;
 
@@ -149,6 +153,34 @@ class _GenerateExportTabState extends State<GenerateExportTab> {
     }
   }
 
+  Future<void> _auditServer() async {
+    setState(() => _busy = true);
+    try {
+      final res = await widget.api.auditServer(outputDir: _outputDirCtrl.text);
+      final passed = res['passed'] == true;
+      final score = res['score'] ?? 0;
+      final tools = res['toolCount'] ?? 0;
+      final tokens = res['estimatedTokens'] ?? 0;
+      final findings = (res['findings'] as List<dynamic>? ?? const [])
+          .whereType<Map>()
+          .map((f) => '[${f['severity']}] ${f['code']}: ${f['message']}')
+          .join('\n');
+      setState(() {
+        _statusOk = passed;
+        _statusLog =
+            'MCP Audit ${passed ? "PASSED" : "FAILED"} — Score: $score/100 ($tools tools, ~$tokens tokens)\n'
+            '${findings.isEmpty ? "No security or annotation findings." : findings}';
+      });
+    } catch (e) {
+      setState(() {
+        _statusOk = false;
+        _statusLog = 'Audit failed: $e';
+      });
+    } finally {
+      setState(() => _busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final configs = widget.clientConfigs;
@@ -242,6 +274,11 @@ jobs:
                       icon: const Icon(Icons.compare_arrows_rounded),
                       label: const Text('Check Drift'),
                     ),
+                    OutlinedButton.icon(
+                      onPressed: _busy ? null : _auditServer,
+                      icon: const Icon(Icons.verified_user_outlined),
+                      label: const Text('Audit MCP'),
+                    ),
                   ],
                 ),
                 if (_statusLog != null) ...[
@@ -288,6 +325,27 @@ jobs:
           title: '.github/workflows/dev-mcp-drift.yml',
           code: ciSnippet,
         ),
+        if (widget.agentsGuide.isNotEmpty || widget.metaMcpConfigs.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          const Text(
+            'AI Coding Agent Integration (AGENTS.md & Meta-MCP)',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Connect AI coding agents to `dev-mcp mcp` so they can inspect unstandardized codebases, register `.dev-mcp/rules.yaml` tools, regenerate, and run smoke tests autonomously.',
+            style: TextStyle(fontSize: 12.5, color: Color(0xFF94A3B8)),
+          ),
+          const SizedBox(height: 10),
+          if (widget.agentsGuide.isNotEmpty) ...[
+            CopyableCodeCard(title: 'AGENTS.md', code: widget.agentsGuide),
+            const SizedBox(height: 12),
+          ],
+          for (final entry in widget.metaMcpConfigs.entries) ...[
+            CopyableCodeCard(title: entry.key, code: entry.value),
+            const SizedBox(height: 12),
+          ],
+        ],
       ],
     );
   }

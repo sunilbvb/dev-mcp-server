@@ -10,18 +10,23 @@ class StudioState {
     required this.outputDir,
     required this.clientConfigs,
     required this.bridgeRunning,
+    this.metaMcpConfigs = const {},
+    this.agentsGuide = '',
     this.activeServerFile,
   });
 
   final CapabilityReport? report;
   final String? outputDir;
   final Map<String, String> clientConfigs;
+  final Map<String, String> metaMcpConfigs;
+  final String agentsGuide;
   final bool bridgeRunning;
   final String? activeServerFile;
 
   factory StudioState.fromJson(Map<String, dynamic> json) {
     final rawReport = json['report'];
     final rawConfigs = json['clientConfigs'] as Map? ?? const {};
+    final rawMetaConfigs = json['metaMcpConfigs'] as Map? ?? const {};
     return StudioState(
       report: rawReport is Map
           ? CapabilityReport.fromJson(Map<String, dynamic>.from(rawReport))
@@ -30,6 +35,10 @@ class StudioState {
       clientConfigs: rawConfigs.map(
         (k, v) => MapEntry(k.toString(), v.toString()),
       ),
+      metaMcpConfigs: rawMetaConfigs.map(
+        (k, v) => MapEntry(k.toString(), v.toString()),
+      ),
+      agentsGuide: json['agentsGuide'] as String? ?? '',
       bridgeRunning: json['bridgeRunning'] as bool? ?? false,
       activeServerFile: json['activeServerFile'] as String?,
     );
@@ -128,6 +137,62 @@ class DevMcpApiClient {
       headers: {'Content-Type': 'application/json'},
       body: jsonEncode({
         if (outputDir != null && outputDir.isNotEmpty) 'outputDir': outputDir,
+      }),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<Map<String, dynamic>> auditServer({
+    String? outputDir,
+    String? url,
+    String? command,
+    List<String> args = const [],
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/api/audit'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        if (outputDir != null && outputDir.isNotEmpty) 'outputDir': outputDir,
+        if (url != null && url.isNotEmpty) 'url': url,
+        if (command != null && command.isNotEmpty) 'command': command,
+        if (args.isNotEmpty) 'args': args,
+      }),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<List<Map<String, dynamic>>> fetchActivity() async {
+    final res = await http.get(Uri.parse('$baseUrl/api/activity'));
+    final data = _decodeJson(res);
+    return (data['entries'] as List<dynamic>? ?? const [])
+        .whereType<Map>()
+        .map((e) => Map<String, dynamic>.from(e))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> replayCall({
+    required String toolName,
+    required Map<String, dynamic> arguments,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/api/replay'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'toolName': toolName, 'arguments': arguments}),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<Map<String, dynamic>> runEvals({
+    List<String> modes = const ['flat', 'grouped', 'lazy'],
+    String? geminiApiKey,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/api/eval'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'modes': modes,
+        if (geminiApiKey != null && geminiApiKey.trim().isNotEmpty)
+          'geminiApiKey': geminiApiKey.trim(),
       }),
     );
     return _decodeJson(res);

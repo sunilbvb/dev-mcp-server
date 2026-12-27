@@ -389,6 +389,8 @@ class CapabilityReport {
     required this.groups,
     required this.envRequirements,
     this.useGroupedTools = false,
+    this.useLazyTools = false,
+    this.includeDevLoop = false,
     this.authHeaderName = '',
     this.authEnvVar = '',
     this.profile,
@@ -404,6 +406,8 @@ class CapabilityReport {
   final List<ToolGroup> groups;
   final List<EnvRequirement> envRequirements;
   final bool useGroupedTools;
+  final bool useLazyTools;
+  final bool includeDevLoop;
   final String authHeaderName;
   final String authEnvVar;
   final ProjectProfile? profile;
@@ -421,6 +425,8 @@ class CapabilityReport {
     List<ToolGroup>? groups,
     List<EnvRequirement>? envRequirements,
     bool? useGroupedTools,
+    bool? useLazyTools,
+    bool? includeDevLoop,
     String? authHeaderName,
     String? authEnvVar,
     ProjectProfile? profile,
@@ -436,6 +442,8 @@ class CapabilityReport {
       groups: groups ?? this.groups,
       envRequirements: envRequirements ?? this.envRequirements,
       useGroupedTools: useGroupedTools ?? this.useGroupedTools,
+      useLazyTools: useLazyTools ?? this.useLazyTools,
+      includeDevLoop: includeDevLoop ?? this.includeDevLoop,
       authHeaderName: authHeaderName ?? this.authHeaderName,
       authEnvVar: authEnvVar ?? this.authEnvVar,
       profile: profile ?? this.profile,
@@ -452,6 +460,8 @@ class CapabilityReport {
       'baseUrl': baseUrl,
       'scannedAt': scannedAt.toUtc().toIso8601String(),
       'useGroupedTools': useGroupedTools,
+      'useLazyTools': useLazyTools,
+      'includeDevLoop': includeDevLoop,
       'authHeaderName': authHeaderName,
       'authEnvVar': authEnvVar,
       'summary': {
@@ -482,6 +492,8 @@ class CapabilityReport {
       scannedAt: DateTime.tryParse(json['scannedAt'] as String? ?? '') ??
           DateTime.now().toUtc(),
       useGroupedTools: json['useGroupedTools'] as bool? ?? false,
+      useLazyTools: json['useLazyTools'] as bool? ?? false,
+      includeDevLoop: json['includeDevLoop'] as bool? ?? false,
       authHeaderName: json['authHeaderName'] as String? ?? '',
       authEnvVar: json['authEnvVar'] as String? ?? '',
       operations: (json['operations'] as List<dynamic>? ?? const [])

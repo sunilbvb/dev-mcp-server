@@ -11,6 +11,7 @@ import 'capability_scanner.dart';
 import 'cli_scanner.dart';
 import 'dart_flutter_melos_scanner.dart';
 import 'db_schema_scanner.dart';
+import 'dev_loop_profile.dart';
 import 'env_scanner.dart';
 import 'express_scanner.dart';
 import 'fastapi_scanner.dart';
@@ -19,6 +20,7 @@ import 'openapi_scanner.dart';
 import 'rules_scanner.dart';
 import 'scanner_utils.dart';
 import 'stack_detector.dart';
+import 'universal_fallback_scanner.dart';
 
 /// Orchestrates stack detection, capability extraction, safety classification, and grouping.
 class ProjectScanner {
@@ -32,6 +34,7 @@ class ProjectScanner {
     EnvScanner? envScanner,
     SafetyClassifier? safetyClassifier,
     WorkflowGrouper? workflowGrouper,
+    UniversalFallbackScanner? fallbackScanner,
     List<CapabilityScanner>? scanners,
   })  : _stackDetector = stackDetector ?? StackDetector(),
         _openApiScanner = openApiScanner ?? OpenApiScanner(),
@@ -42,11 +45,13 @@ class ProjectScanner {
         _envScanner = envScanner ?? EnvScanner(),
         _safetyClassifier = safetyClassifier ?? SafetyClassifier(),
         _workflowGrouper = workflowGrouper ?? WorkflowGrouper(),
+        _fallbackScanner = fallbackScanner ?? UniversalFallbackScanner(),
         _scanners = scanners ??
             [
               DartFlutterMelosScanner(),
               MultiStackRouteScanner(),
               RulesScanner(),
+              UniversalFallbackScanner(),
             ];
 
   final StackDetector _stackDetector;
@@ -58,6 +63,7 @@ class ProjectScanner {
   final EnvScanner _envScanner;
   final SafetyClassifier _safetyClassifier;
   final WorkflowGrouper _workflowGrouper;
+  final UniversalFallbackScanner _fallbackScanner;
   final List<CapabilityScanner> _scanners;
 
   CapabilityReport scan(
@@ -113,6 +119,19 @@ class ProjectScanner {
       merged.putIfAbsent(key, () => op);
     }
 
+    // If no route, CLI, DB, or custom capabilities were found on a non-empty
+    // codebase (unstandardized/undocumented/proprietary stack), automatically
+    // synthesize baseline read-only inspection capabilities.
+    if (merged.isEmpty) {
+      final baseline = _fallbackScanner.synthesizeBaselineOperations(rootDir, profile);
+      for (final op in baseline) {
+        merged.putIfAbsent(op.id, () => op);
+      }
+      if (baseline.isNotEmpty && !stacks.contains('Generic Codebase')) {
+        stacks.add('Generic Codebase');
+      }
+    }
+
     final classified = merged.values.map(_safetyClassifier.classify).toList()
       ..sort((a, b) => '${a.path} ${a.method}'.compareTo('${b.path} ${b.method}'));
 
@@ -147,16 +166,22 @@ class ProjectScanner {
     final baseUrl = existingReport?.baseUrl ??
         openApiResult.detectedBaseUrl ??
         _expressScanner.detectBaseUrl(rootDir) ??
-        ((fastApiOps.isNotEmpty || stacks.contains('Django'))
+        ((fastApiOps.isNotEmpty ||
+                stacks.contains('Django') ||
+                stacks.contains('PHP/Laravel'))
             ? 'http://localhost:8000'
-            : ((stacks.contains('Go') ||
-                    stacks.contains('Rust') ||
-                    stacks.contains('JVM') ||
-                    stacks.contains('Dart/Shelf'))
-                ? 'http://localhost:8080'
-                : 'http://localhost:3000'));
+            : (stacks.contains('Phoenix')
+                ? 'http://localhost:4000'
+                : (stacks.contains('ASP.NET')
+                    ? 'http://localhost:5000'
+                    : ((stacks.contains('Go') ||
+                            stacks.contains('Rust') ||
+                            stacks.contains('JVM') ||
+                            stacks.contains('Dart/Shelf'))
+                        ? 'http://localhost:8080'
+                        : 'http://localhost:3000'))));
 
-    return CapabilityReport(
+    final report = CapabilityReport(
       schemaVersion: '1.0',
       projectName: projectName,
       projectPath: rootDir.path,
@@ -167,10 +192,16 @@ class ProjectScanner {
       groups: groups,
       envRequirements: envRequirements,
       useGroupedTools: existingReport?.useGroupedTools ?? false,
+      useLazyTools: existingReport?.useLazyTools ?? false,
+      includeDevLoop: existingReport?.includeDevLoop ?? false,
       authHeaderName: existingReport?.authHeaderName ?? '',
       authEnvVar: existingReport?.authEnvVar ?? _guessAuthEnvVar(envRequirements),
       profile: profile.copyWith(detectedStacks: stacks),
     );
+
+    return report.includeDevLoop
+        ? DevLoopProfileBuilder().apply(report, enable: true)
+        : report;
   }
 
   String _detectProjectName(Directory rootDir) {

@@ -19,6 +19,11 @@ Future<void> main(List<String> arguments) async {
     ..addCommand(_CheckCommand())
     ..addCommand(_RegenerateCommand())
     ..addCommand(_UiCommand())
+    ..addCommand(_McpCommand())
+    ..addCommand(_AuditCommand())
+    ..addCommand(_EvalCommand())
+    ..addCommand(_LinkCommand())
+    ..addCommand(_UnlinkCommand())
     ..addCommand(_DoctorCommand())
     ..addCommand(_BuildCommand());
 
@@ -41,9 +46,19 @@ class _ScanCommand extends Command<int> {
         help: 'Use Gemini AI discovery fallback on a secret-safe project snapshot.',
         negatable: false,
       )
+      ..addFlag(
+        'auto-ai',
+        help: 'Automatically invoke AI discovery when GEMINI_API_KEY is set and deterministic scanners find only baseline inspection tools.',
+        negatable: false,
+      )
+      ..addFlag(
+        'save-rules',
+        help: 'Persist AI-discovered operations into <project>/.dev-mcp/rules.yaml.',
+        negatable: false,
+      )
       ..addOption(
         'gemini-key',
-        help: 'Gemini API key for --ai-discover (or set GEMINI_API_KEY).',
+        help: 'Gemini API key for --ai-discover / --auto-ai (or set GEMINI_API_KEY).',
       );
   }
 
@@ -66,10 +81,14 @@ class _ScanCommand extends Command<int> {
       }
       var report = ProjectScanner().scan(scanPath);
 
-      if (argResults!['ai-discover'] as bool) {
-        final key = (argResults!['gemini-key'] as String?)?.trim() ??
-            Platform.environment['GEMINI_API_KEY'] ??
-            '';
+      final aiDiscover = argResults!['ai-discover'] as bool;
+      final autoAi = argResults!['auto-ai'] as bool;
+      final key = (argResults!['gemini-key'] as String?)?.trim() ??
+          Platform.environment['GEMINI_API_KEY'] ??
+          '';
+      final aiService = AiDiscoveryService();
+
+      if (aiDiscover || (autoAi && key.isNotEmpty && aiService.needsAiFallback(report))) {
         if (key.isEmpty) {
           stderr.writeln(
             'Error: --ai-discover requires --gemini-key or GEMINI_API_KEY.',
@@ -77,11 +96,23 @@ class _ScanCommand extends Command<int> {
           return 64;
         }
         stdout.writeln('Running secret-safe AI discovery...');
-        report = await AiDiscoveryService().discover(
+        report = await aiService.discover(
           rootDir: Directory(p.normalize(p.absolute(scanPath))),
           baseReport: report,
           geminiApiKey: key,
         );
+        if (argResults!['save-rules'] as bool) {
+          final aiOps = report.operations
+              .where((o) => o.source == OperationSource.aiDiscovery)
+              .toList();
+          if (aiOps.isNotEmpty) {
+            final rulesFile = RulesFileManager().upsertOperations(
+              projectPath: p.normalize(p.absolute(scanPath)),
+              operations: aiOps,
+            );
+            stdout.writeln('Saved ${aiOps.length} discovered rules to ${rulesFile.path}');
+          }
+        }
       }
 
       final outPath = argResults!['out'] as String?;
@@ -209,7 +240,28 @@ class _GenerateCommand extends Command<int> {
       ..addOption('out', abbr: 'o', help: 'Output directory (default: <project>/.dev-mcp).')
       ..addOption('report', help: 'Use an existing capability-report.json instead of scanning fresh.')
       ..addFlag('include-write', help: 'Also enable write operations by default.', negatable: false)
-      ..addFlag('grouped', help: 'Expose grouped workflow tools instead of per-endpoint tools.', negatable: false);
+      ..addFlag('grouped', help: 'Expose grouped workflow tools instead of per-endpoint tools.', negatable: false)
+      ..addFlag('lazy-tools', help: 'Expose 3 constant-overhead lazy discovery tools (search_tools, get_tool_schema, invoke_tool).', negatable: false)
+      ..addOption('profile', help: 'Optional capability profile (e.g. coding-agent to include git_changed, test_affected, app_start/logs/stop, verify_live_contract).')
+      ..addFlag(
+        'ai-discover',
+        help: 'Use Gemini AI discovery fallback before generating.',
+        negatable: false,
+      )
+      ..addFlag(
+        'auto-ai',
+        help: 'Automatically invoke AI discovery when GEMINI_API_KEY is set and no executable tools were found.',
+        negatable: false,
+      )
+      ..addFlag(
+        'save-rules',
+        help: 'Persist AI-discovered operations into <project>/.dev-mcp/rules.yaml.',
+        negatable: false,
+      )
+      ..addOption(
+        'gemini-key',
+        help: 'Gemini API key for --ai-discover / --auto-ai (or set GEMINI_API_KEY).',
+      );
   }
 
   @override
@@ -229,6 +281,40 @@ class _GenerateCommand extends Command<int> {
           )
         : ProjectScanner().scan(path);
 
+    final aiDiscover = argResults!['ai-discover'] as bool;
+    final autoAi = argResults!['auto-ai'] as bool;
+    final key = (argResults!['gemini-key'] as String?)?.trim() ??
+        Platform.environment['GEMINI_API_KEY'] ??
+        '';
+    final aiService = AiDiscoveryService();
+
+    if (reportOption == null &&
+        (aiDiscover || (autoAi && key.isNotEmpty && aiService.needsAiFallback(report)))) {
+      if (key.isEmpty) {
+        stderr.writeln(
+          'Error: --ai-discover requires --gemini-key or GEMINI_API_KEY.',
+        );
+        return 64;
+      }
+      stdout.writeln('Running secret-safe AI discovery...');
+      report = await aiService.discover(
+        rootDir: Directory(p.normalize(p.absolute(path))),
+        baseReport: report,
+        geminiApiKey: key,
+      );
+      if (argResults!['save-rules'] as bool) {
+        final aiOps = report.operations
+            .where((o) => o.source == OperationSource.aiDiscovery)
+            .toList();
+        if (aiOps.isNotEmpty) {
+          RulesFileManager().upsertOperations(
+            projectPath: p.normalize(p.absolute(path)),
+            operations: aiOps,
+          );
+        }
+      }
+    }
+
     if (argResults!['include-write'] as bool) {
       report = report.copyWith(
         operations: report.operations
@@ -243,6 +329,13 @@ class _GenerateCommand extends Command<int> {
     if (argResults!['grouped'] as bool) {
       report = report.copyWith(useGroupedTools: true);
     }
+    if (argResults!['lazy-tools'] as bool) {
+      report = report.copyWith(useLazyTools: true);
+    }
+    final profileOpt = (argResults!['profile'] as String?)?.trim().toLowerCase() ?? '';
+    if (profileOpt == 'coding-agent') {
+      report = DevLoopProfileBuilder().apply(report, enable: true);
+    }
 
     final artifacts = McpServerGenerator().generate(
       report,
@@ -253,6 +346,7 @@ class _GenerateCommand extends Command<int> {
     stdout.writeln('\nGenerated MCP server at: ${artifacts.outputDir}');
     stdout.writeln('  Server:     ${artifacts.serverFile}');
     stdout.writeln('  Smoke test: ${artifacts.smokeTestFile}');
+    stdout.writeln('  Agent guide:${p.join(artifacts.outputDir, 'AGENTS.md')}');
     stdout.writeln('  Configs:    ${p.join(artifacts.outputDir, 'configs')}');
     return 0;
   }
@@ -378,6 +472,220 @@ class _UiCommand extends Command<int> {
       if (!completer.isCompleted) completer.complete();
     });
     await completer.future;
+    return 0;
+  }
+}
+
+class _McpCommand extends Command<int> {
+  @override
+  String get name => 'mcp';
+
+  @override
+  String get description =>
+      'Run dev-mcp itself as a Meta-MCP stdio server for AI coding agents.';
+
+  @override
+  Future<int> run() async {
+    final defaultPath = argResults!.rest.isNotEmpty ? argResults!.rest.first : '.';
+    final server = MetaMcpServer(defaultProjectPath: defaultPath);
+    await server.serveStdio();
+    return 0;
+  }
+}
+
+class _AuditCommand extends Command<int> {
+  _AuditCommand() {
+    argParser
+      ..addFlag('json', help: 'Print raw JSON audit report.', negatable: false)
+      ..addFlag(
+        'strict',
+        help: 'Exit non-zero on medium as well as high severity findings.',
+        negatable: false,
+      );
+  }
+
+  @override
+  String get name => 'audit';
+
+  @override
+  String get description =>
+      'Security and agent-ergonomics audit for any MCP server (directory, HTTP URL, or stdio command).';
+
+  @override
+  Future<int> run() async {
+    final rest = argResults!.rest;
+    final runner = McpAuditRunner();
+    late final McpAuditReport report;
+
+    if (rest.isEmpty || (rest.length == 1 && Directory(rest.first).existsSync())) {
+      final dirPath = rest.isEmpty ? '.' : rest.first;
+      final absDir = p.normalize(p.absolute(dirPath));
+      final serverFile = File(p.join(absDir, '.dev-mcp', 'bin', 'server.dart'));
+      if (!serverFile.existsSync()) {
+        stderr.writeln('No generated MCP server found at ${serverFile.path}. Pass a command or HTTP URL.');
+        return 2;
+      }
+      report = await runner.auditStdio(
+        executable: resolveDartExecutable(),
+        args: ['run', serverFile.path],
+        workingDirectory: p.join(absDir, '.dev-mcp'),
+      );
+    } else if (rest.length == 1 &&
+        (rest.first.startsWith('http://') || rest.first.startsWith('https://'))) {
+      report = await runner.auditHttp(Uri.parse(rest.first));
+    } else {
+      final cmdParts = rest.length == 1 && rest.first.contains(' ')
+          ? rest.first.trim().split(RegExp(r'\s+'))
+          : rest;
+      report = await runner.auditStdio(
+        executable: cmdParts.first,
+        args: cmdParts.skip(1).toList(),
+      );
+    }
+
+    if (argResults!['json'] as bool) {
+      stdout.writeln(const JsonEncoder.withIndent('  ').convert(report.toJson()));
+    } else {
+      stdout.writeln('MCP Audit: ${report.serverName} (protocol ${report.protocolVersion})');
+      stdout.writeln(
+        'Score: ${report.score}/100 | Tools: ${report.toolCount} (~${report.estimatedTokens} tokens) | Resources: ${report.resourceCount} | Prompts: ${report.promptCount}',
+      );
+      if (report.findings.isEmpty) {
+        stdout.writeln('No findings — server follows MCP safety and annotation best practices.');
+      } else {
+        stdout.writeln('');
+        for (final f in report.findings) {
+          final tag = '[${f.severity.name.toUpperCase()}]'.padRight(8);
+          stdout.writeln('  $tag ${f.code}: ${f.message}');
+          if (f.recommendation.isNotEmpty) {
+            stdout.writeln('           -> ${f.recommendation}');
+          }
+        }
+      }
+    }
+
+    final strict = argResults!['strict'] as bool;
+    if (report.hasHighSeverity || (strict && report.hasMediumOrHigher)) {
+      return 1;
+    }
+    return 0;
+  }
+}
+
+class _EvalCommand extends Command<int> {
+  _EvalCommand() {
+    argParser
+      ..addOption('modes', defaultsTo: 'flat,grouped,lazy', help: 'Comma-separated modes to benchmark.')
+      ..addOption('gemini-key', help: 'Optional Gemini API key (or GEMINI_API_KEY).')
+      ..addFlag('json', help: 'Print raw JSON eval output.', negatable: false);
+  }
+
+  @override
+  String get name => 'eval';
+
+  @override
+  String get description =>
+      'Benchmark tool-selection accuracy and token cost across flat, grouped, and lazy modes.';
+
+  @override
+  Future<int> run() async {
+    final target = argResults!.rest.isNotEmpty ? argResults!.rest.first : '.';
+    final absDir = p.normalize(p.absolute(target));
+    final report = ProjectScanner().scan(absDir);
+    final modes = (argResults!['modes'] as String)
+        .split(',')
+        .map((m) => m.trim())
+        .where((m) => m.isNotEmpty)
+        .toList();
+    final key = (argResults!['gemini-key'] as String?)?.trim() ??
+        Platform.environment['GEMINI_API_KEY'];
+
+    final res = await EvalRunner().evaluate(
+      report: report,
+      modes: modes,
+      geminiApiKey: key,
+    );
+
+    if (argResults!['json'] as bool) {
+      stdout.writeln(const JsonEncoder.withIndent('  ').convert(res));
+      return 0;
+    }
+
+    stdout.writeln('MCP Eval for ${report.projectName} (${res['usingGemini'] == true ? 'Gemini' : 'Deterministic'}):');
+    final modeMap = Map<String, dynamic>.from(res['results'] as Map);
+    for (final entry in modeMap.entries) {
+      final m = Map<String, dynamic>.from(entry.value as Map);
+      stdout.writeln(
+        '  ${entry.key.padRight(8)} -> ${m['passedCases']}/${m['totalCases']} passed (${m['accuracyPercent']}%) | ${m['toolCount']} tools (~${m['estimatedTokens']} tokens)',
+      );
+    }
+    return 0;
+  }
+}
+
+class _LinkCommand extends Command<int> {
+  _LinkCommand() {
+    argParser
+      ..addOption('client', abbr: 'c', defaultsTo: 'cursor', help: 'IDE/client: cursor, vscode, claude, antigravity.')
+      ..addOption('config', help: 'Optional custom config file path.')
+      ..addOption('mcp-dir', help: 'Generated .dev-mcp directory.')
+      ..addFlag('meta', help: 'Also link dev-mcp-control-plane (`dev-mcp mcp`).', negatable: false)
+      ..addFlag('dry-run', help: 'Preview target config without writing.', negatable: false);
+  }
+
+  @override
+  String get name => 'link';
+
+  @override
+  String get description => 'Automatically install the generated MCP server into Cursor, VS Code, Claude, or Antigravity.';
+
+  @override
+  Future<int> run() async {
+    final target = argResults!.rest.isNotEmpty ? argResults!.rest.first : '.';
+    final result = IdeLinker().link(
+      client: argResults!['client'] as String,
+      projectPath: target,
+      mcpDir: argResults!['mcp-dir'] as String?,
+      customConfigPath: argResults!['config'] as String?,
+      includeMetaMcp: argResults!['meta'] as bool,
+      dryRun: argResults!['dry-run'] as bool,
+    );
+    stdout.writeln(
+      '${result.dryRun ? '[DRY RUN] ' : ''}Linked "${result.serverKey}" for ${result.client} -> ${result.configPath}',
+    );
+    if (result.backupPath != null) {
+      stdout.writeln('  Backup saved at: ${result.backupPath}');
+    }
+    return 0;
+  }
+}
+
+class _UnlinkCommand extends Command<int> {
+  _UnlinkCommand() {
+    argParser
+      ..addOption('client', abbr: 'c', defaultsTo: 'cursor', help: 'IDE/client: cursor, vscode, claude, antigravity.')
+      ..addOption('config', help: 'Optional custom config file path.')
+      ..addFlag('dry-run', help: 'Preview removal without writing.', negatable: false);
+  }
+
+  @override
+  String get name => 'unlink';
+
+  @override
+  String get description => 'Remove the generated MCP server entry from an IDE/client config.';
+
+  @override
+  Future<int> run() async {
+    final target = argResults!.rest.isNotEmpty ? argResults!.rest.first : '.';
+    final result = IdeLinker().unlink(
+      client: argResults!['client'] as String,
+      projectPath: target,
+      customConfigPath: argResults!['config'] as String?,
+      dryRun: argResults!['dry-run'] as bool,
+    );
+    stdout.writeln(
+      '${result.dryRun ? '[DRY RUN] ' : ''}${result.action} "${result.serverKey}" (${result.configPath})',
+    );
     return 0;
   }
 }

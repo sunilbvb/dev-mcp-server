@@ -65,6 +65,8 @@ class _StudioHomePageState extends State<StudioHomePage> {
   CapabilityReport? _report;
   String _outputDir = '';
   Map<String, String> _clientConfigs = const {};
+  Map<String, String> _metaMcpConfigs = const {};
+  String _agentsGuide = '';
   bool _bridgeRunning = false;
   bool _loading = false;
   String? _error;
@@ -99,6 +101,8 @@ class _StudioHomePageState extends State<StudioHomePage> {
       _report = state.report;
       _outputDir = state.outputDir ?? '';
       _clientConfigs = state.clientConfigs;
+      _metaMcpConfigs = state.metaMcpConfigs;
+      _agentsGuide = state.agentsGuide;
       _bridgeRunning = state.bridgeRunning;
       if (state.report != null && state.report!.projectPath.isNotEmpty) {
         _pathCtrl.text = state.report!.projectPath;
@@ -578,6 +582,8 @@ class _StudioHomePageState extends State<StudioHomePage> {
                           report: report,
                           outputDir: _outputDir,
                           clientConfigs: _clientConfigs,
+                          metaMcpConfigs: _metaMcpConfigs,
+                          agentsGuide: _agentsGuide,
                           onReportChanged: (updated) =>
                               setState(() => _report = updated),
                           onStateUpdated: _applyState,

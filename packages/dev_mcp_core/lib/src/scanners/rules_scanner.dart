@@ -87,6 +87,39 @@ class RulesScanner implements CapabilityScanner {
       );
     }
 
+    if (kind == 'handler') {
+      final handlerPath = item['handler']?.toString().trim() ?? '';
+      if (handlerPath.isEmpty) return null;
+      final runtime = item['runtime']?.toString().trim() ?? '';
+      final workingDir = item['workingDirectory']?.toString() ?? '.';
+      final path = 'handler://rules/$toolName';
+      return CapabilityOperation(
+        id: 'rules_handler_${toolName}_$index',
+        toolName: toolName,
+        method: 'HANDLER',
+        path: path,
+        summary: item['summary']?.toString() ?? description,
+        description: description,
+        safety: safety,
+        enabled: safety == OperationSafety.readOnly,
+        requiresConfirmation: safety == OperationSafety.destructive,
+        source: OperationSource.rules,
+        parameters: params,
+        sourceFile: '.dev-mcp/rules.yaml',
+        sourceLine: 1,
+        fingerprint: computeOperationFingerprint(
+          method: 'HANDLER',
+          path: path,
+          parameters: params,
+        ),
+        metadata: {
+          'handler': handlerPath,
+          if (runtime.isNotEmpty) 'runtime': runtime,
+          'workingDirectory': workingDir,
+        },
+      );
+    }
+
     final executable = item['executable']?.toString() ?? '';
     if (executable.isEmpty) return null;
     final baseArgs = item['args'] is YamlList

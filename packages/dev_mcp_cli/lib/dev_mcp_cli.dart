@@ -1,5 +1,9 @@
 export 'src/ai_discovery.dart';
 export 'src/chat_agent.dart';
+export 'src/eval_runner.dart';
+export 'src/ide_linker.dart';
+export 'src/mcp_auditor_runner.dart';
 export 'src/mcp_bridge.dart';
+export 'src/meta_mcp_server.dart';
 export 'src/runtime_utils.dart';
 export 'src/ui_server.dart';
