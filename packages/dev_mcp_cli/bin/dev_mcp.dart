@@ -243,6 +243,11 @@ class _GenerateCommand extends Command<int> {
       ..addOption('out', abbr: 'o', help: 'Output directory (default: <project>/.dev-mcp).')
       ..addOption('report', help: 'Use an existing capability-report.json instead of scanning fresh.')
       ..addFlag('include-write', help: 'Also enable write operations by default.', negatable: false)
+      ..addFlag(
+        'enable-all-http',
+        help: 'Enable all HTTP endpoints (read, write, destructive with confirm guards) while keeping mutating CLI scripts disabled.',
+        negatable: false,
+      )
       ..addFlag('grouped', help: 'Expose grouped workflow tools instead of per-endpoint tools.', negatable: false)
       ..addFlag('lazy-tools', help: 'Expose 3 constant-overhead lazy discovery tools (search_tools, get_tool_schema, invoke_tool).', negatable: false)
       ..addOption('profile', help: 'Optional capability profile (e.g. coding-agent to include git_changed, test_affected, app_start/logs/stop, verify_live_contract).')
@@ -327,6 +332,26 @@ class _GenerateCommand extends Command<int> {
                   : op,
             )
             .toList(),
+      );
+    }
+    if (argResults!['enable-all-http'] as bool) {
+      const httpMethods = {'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'};
+      report = report.copyWith(
+        operations: report.operations.map((op) {
+          final isHttp = !op.path.startsWith('cli://') &&
+              !op.path.startsWith('inspect://') &&
+              !op.path.startsWith('query://') &&
+              httpMethods.contains(op.method.toUpperCase());
+          if (isHttp) {
+            return op.copyWith(
+              enabled: true,
+              requiresConfirmation: op.safety == OperationSafety.destructive
+                  ? true
+                  : op.requiresConfirmation,
+            );
+          }
+          return op.copyWith(enabled: op.safety == OperationSafety.readOnly);
+        }).toList(),
       );
     }
     if (argResults!['grouped'] as bool) {

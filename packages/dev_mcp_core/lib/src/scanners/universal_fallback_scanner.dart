@@ -100,9 +100,49 @@ class UniversalFallbackScanner implements CapabilityScanner {
     'build',
     '.next',
     '.idea',
+    '.cache',
+    '.run',
+    '.pytest_cache',
+    '.mypy_cache',
+    '.ruff_cache',
+    '.turbo',
+    '.gradle',
+    '.pub-cache',
     'coverage',
     'Pods',
   };
+
+  static Set<String> _loadGitignorePatterns(Directory rootDir) {
+    final patterns = <String>{};
+    final gi = File(p.join(rootDir.path, '.gitignore'));
+    if (!gi.existsSync()) return patterns;
+    try {
+      for (final raw in gi.readAsLinesSync()) {
+        final line = raw.trim();
+        if (line.isEmpty || line.startsWith('#') || line.startsWith('!')) continue;
+        final cleaned = line.replaceAll('\\', '/').replaceFirst(RegExp(r'^/'), '').replaceAll(RegExp(r'/$'), '');
+        if (cleaned.isNotEmpty) patterns.add(cleaned);
+      }
+    } catch (_) {}
+    return patterns;
+  }
+
+  static bool _isGitignored(String relPath, Set<String> patterns) {
+    if (patterns.isEmpty) return false;
+    final norm = relPath.replaceAll('\\', '/');
+    for (final pat in patterns) {
+      if (pat.contains('*')) {
+        final reStr = '^${RegExp.escape(pat).replaceAll(r'\*\*', '.*').replaceAll(r'\*', '[^/]*')}\$';
+        if (RegExp(reStr).hasMatch(norm)) return true;
+        final base = p.basename(norm);
+        final baseReStr = '^${RegExp.escape(pat).replaceAll(r'\*', '.*')}\$';
+        if (!pat.contains('/') && RegExp(baseReStr).hasMatch(base)) return true;
+      } else {
+        if (norm == pat || norm.startsWith('$pat/') || p.basename(norm) == pat) return true;
+      }
+    }
+    return false;
+  }
 
   @override
   String get id => 'universal_fallback';
@@ -263,6 +303,7 @@ class UniversalFallbackScanner implements CapabilityScanner {
     final entrypoints = <String>[];
     final configFiles = <String>[];
     final docs = <Map<String, String>>[];
+    final gitignorePatterns = _loadGitignorePatterns(rootDir);
 
     void visit(Directory dir, int depth) {
       if (depth > 5 || files.length >= 250) return;
@@ -275,13 +316,17 @@ class UniversalFallbackScanner implements CapabilityScanner {
       entries.sort((a, b) => a.path.compareTo(b.path));
       for (final entity in entries) {
         final name = p.basename(entity.path);
+        final rel =
+            p.relative(entity.path, from: rootDir.path).replaceAll('\\', '/');
         if (entity is Directory) {
-          if (_ignoredDirs.contains(name)) continue;
+          if (_ignoredDirs.contains(name) || _isGitignored(rel, gitignorePatterns)) {
+            continue;
+          }
           visit(entity, depth + 1);
         } else if (entity is File) {
-          if (_isSecretFileName(name)) continue;
-          final rel =
-              p.relative(entity.path, from: rootDir.path).replaceAll('\\', '/');
+          if (_isSecretFileName(name) || _isGitignored(rel, gitignorePatterns)) {
+            continue;
+          }
           files.add(rel);
 
           final ext = p.extension(name).toLowerCase();

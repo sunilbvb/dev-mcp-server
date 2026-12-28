@@ -104,6 +104,11 @@ class McpServerAuditor {
     caseSensitive: false,
   );
 
+  static final RegExp _secretReferenceSuffixPattern = RegExp(
+    r'_(env|env_var|var|file|path|ref|keychain|service|account|hint)$',
+    caseSensitive: false,
+  );
+
   McpAuditReport audit({
     required Map<String, dynamic> initializeResult,
     required List<Map<String, dynamic>> tools,
@@ -157,6 +162,13 @@ class McpServerAuditor {
         ),
       );
     }
+
+    final allToolNames = tools.map((t) => (t['name'] ?? '').toString()).toSet();
+    final isLazyToolSet = allToolNames.containsAll(const {
+      'search_tools',
+      'get_tool_schema',
+      'invoke_tool',
+    });
 
     for (final tool in tools) {
       final name = tool['name']?.toString() ?? '';
@@ -215,6 +227,10 @@ class McpServerAuditor {
         );
       }
 
+      final isLazyDispatcher = isLazyToolSet &&
+          name == 'invoke_tool' &&
+          description.toLowerCase().contains('confirm');
+
       if (_dangerousExecutionPattern.hasMatch(name) && !hasConfirmParam) {
         findings.add(
           McpAuditFinding(
@@ -228,7 +244,8 @@ class McpServerAuditor {
           ),
         );
       } else if (probeOp.safety == OperationSafety.destructive &&
-          !hasConfirmParam) {
+          !hasConfirmParam &&
+          !isLazyDispatcher) {
         findings.add(
           McpAuditFinding(
             severity: AuditSeverity.high,
@@ -283,7 +300,8 @@ class McpServerAuditor {
       }
 
       for (final propName in properties.keys) {
-        if (_secretParamPattern.hasMatch(propName)) {
+        if (_secretParamPattern.hasMatch(propName) &&
+            !_secretReferenceSuffixPattern.hasMatch(propName)) {
           findings.add(
             McpAuditFinding(
               severity: AuditSeverity.medium,
