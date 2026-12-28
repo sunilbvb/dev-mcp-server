@@ -5,5 +5,7 @@ export 'src/ide_linker.dart';
 export 'src/mcp_auditor_runner.dart';
 export 'src/mcp_bridge.dart';
 export 'src/meta_mcp_server.dart';
+export 'src/project_watcher.dart';
 export 'src/runtime_utils.dart';
 export 'src/ui_server.dart';
+export 'src/workspace_gateway.dart';

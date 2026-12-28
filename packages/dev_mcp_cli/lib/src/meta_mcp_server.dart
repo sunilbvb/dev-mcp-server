@@ -5,6 +5,7 @@ import 'package:dev_mcp_core/dev_mcp_core.dart';
 import 'package:path/path.dart' as p;
 
 import 'eval_runner.dart';
+import 'ide_linker.dart';
 import 'mcp_auditor_runner.dart';
 import 'runtime_utils.dart';
 
@@ -362,6 +363,48 @@ class MetaMcpServer {
             },
           },
         },
+        {
+          'name': 'export_openapi',
+          'description':
+              'Export scanned HTTP routes (from Express, FastAPI, Rails, Laravel, ASP.NET, Go, Rust, or .dev-mcp/rules.yaml) to an OpenAPI 3.0.3 YAML file.',
+          'annotations': {
+            'readOnlyHint': false,
+            'destructiveHint': false,
+            'idempotentHint': true,
+            'openWorldHint': false,
+          },
+          'inputSchema': {
+            'type': 'object',
+            'properties': {
+              'path': {'type': 'string'},
+              'outFile': {'type': 'string'},
+            },
+          },
+        },
+        {
+          'name': 'link_ide',
+          'description':
+              'Link the generated MCP server (and optionally dev-mcp-control-plane) into Cursor, VS Code, Claude Desktop, or Antigravity.',
+          'annotations': {
+            'readOnlyHint': false,
+            'destructiveHint': false,
+            'idempotentHint': true,
+            'openWorldHint': false,
+          },
+          'inputSchema': {
+            'type': 'object',
+            'properties': {
+              'path': {'type': 'string'},
+              'client': {
+                'type': 'string',
+                'enum': ['cursor', 'vscode', 'claude', 'antigravity'],
+              },
+              'includeMetaMcp': {'type': 'boolean'},
+              'dryRun': {'type': 'boolean'},
+            },
+            'required': ['client'],
+          },
+        },
       ];
 
   Future<Map<String, dynamic>> _dispatchTool(
@@ -414,6 +457,34 @@ class MetaMcpServer {
             modes: modes,
           );
           return _ok(evalRes);
+
+        case 'export_openapi':
+          final scanReport = _scanner.scan(targetPath);
+          final yaml = OpenApiExporter().toYaml(scanReport);
+          final outFile = args['outFile']?.toString().trim();
+          String? writtenPath;
+          if (outFile != null && outFile.isNotEmpty) {
+            final target = File(
+              p.isAbsolute(outFile) ? outFile : p.join(targetPath, outFile),
+            );
+            target.parent.createSync(recursive: true);
+            target.writeAsStringSync(yaml);
+            writtenPath = target.path;
+          }
+          return _ok({
+            'yaml': yaml,
+            if (writtenPath != null) 'writtenPath': writtenPath,
+          });
+
+        case 'link_ide':
+          final client = args['client']?.toString().trim() ?? 'cursor';
+          final linkRes = IdeLinker().link(
+            client: client,
+            projectPath: targetPath,
+            includeMetaMcp: args['includeMetaMcp'] == true,
+            dryRun: args['dryRun'] == true,
+          );
+          return _ok(linkRes.toJson());
 
         case 'generate_mcp_server':
           var report = _scanner.scan(targetPath);

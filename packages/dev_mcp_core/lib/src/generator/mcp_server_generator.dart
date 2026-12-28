@@ -291,13 +291,17 @@ final List<Map<String, dynamic>> mcpPrompts = List<Map<String, dynamic>>.from(
 Future<void> main(List<String> args) async {
   _logPreflightWarnings();
   final httpPortIndex = args.indexOf('--port');
+  final httpHostIndex = args.indexOf('--host');
   final isHttp = args.contains('--http') || httpPortIndex != -1;
   final port = httpPortIndex != -1 && httpPortIndex + 1 < args.length
       ? int.tryParse(args[httpPortIndex + 1]) ?? 3333
       : 3333;
+  final host = httpHostIndex != -1 && httpHostIndex + 1 < args.length
+      ? args[httpHostIndex + 1]
+      : (Platform.environment['MCP_HOST'] ?? '127.0.0.1');
 
   if (isHttp) {
-    await _runHttpServer(port);
+    await _runHttpServer(host, port);
   } else {
     await _runStdioServer();
   }
@@ -368,12 +372,48 @@ Future<void> _runStdioServer() async {
   }
 }
 
-Future<void> _runHttpServer(int port) async {
-  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
-  stderr.writeln('\$serverName listening on http://127.0.0.1:\$port/mcp');
+final List<HttpResponse> _sseClients = [];
+final Map<String, List<DateTime>> _rateLimitBuckets = {};
+String? _cachedOAuthToken;
+DateTime? _cachedOAuthExpiry;
+
+void _broadcastSseNotification(String method, Map<String, dynamic> params) {
+  if (_sseClients.isEmpty) return;
+  final payload = 'event: message\\ndata: \${jsonEncode({'jsonrpc': '2.0', 'method': method, 'params': params})}\\n\\n';
+  for (final client in List<HttpResponse>.from(_sseClients)) {
+    try {
+      client.write(payload);
+    } catch (_) {
+      _sseClients.remove(client);
+    }
+  }
+}
+
+bool _checkRateLimit(String clientIp) {
+  final limit = int.tryParse(Platform.environment['MCP_RATE_LIMIT_PER_MIN'] ?? '') ?? 0;
+  if (limit <= 0) return true;
+  final now = DateTime.now().toUtc();
+  final cutoff = now.subtract(const Duration(minutes: 1));
+  final bucket = _rateLimitBuckets.putIfAbsent(clientIp, () => []);
+  bucket.removeWhere((t) => t.isBefore(cutoff));
+  if (bucket.length >= limit) return false;
+  bucket.add(now);
+  return true;
+}
+
+Future<void> _runHttpServer(String host, int port) async {
+  final bindAddr = host == '0.0.0.0'
+      ? InternetAddress.anyIPv4
+      : (InternetAddress.tryParse(host) ?? InternetAddress.loopbackIPv4);
+  final server = await HttpServer.bind(bindAddr, port);
+  stderr.writeln('\$serverName listening on http://\$host:\$port/mcp');
   await for (final req in server) {
     req.response.headers.set('Access-Control-Allow-Origin', '*');
-    req.response.headers.set('Access-Control-Allow-Headers', 'Content-Type');
+    req.response.headers.set(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Mcp-Session-Id',
+    );
+    req.response.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method == 'OPTIONS') {
       req.response.statusCode = HttpStatus.noContent;
       await req.response.close();
@@ -385,17 +425,68 @@ Future<void> _runHttpServer(int port) async {
       req.response.write(jsonEncode({
         'status': 'ok',
         'server': serverName,
+        'mcpEnv': Platform.environment['MCP_ENV'] ?? 'local',
+        'authEnabled': (Platform.environment['MCP_AUTH_TOKEN'] ?? '').isNotEmpty,
         ...preflight,
       }));
       await req.response.close();
       continue;
     }
-    if (req.uri.path == '/mcp' && req.method == 'POST') {
-      final body = await utf8.decoder.bind(req).join();
-      final decoded = jsonDecode(body) as Map<String, dynamic>;
-      final rpc = await handleJsonRpc(decoded);
+
+    final expectedToken = (Platform.environment['MCP_AUTH_TOKEN'] ?? '').trim();
+    if (expectedToken.isNotEmpty) {
+      final authHeader = req.headers.value('authorization') ?? '';
+      if (authHeader != 'Bearer \$expectedToken') {
+        req.response.statusCode = HttpStatus.unauthorized;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'error': 'Unauthorized: valid Bearer MCP_AUTH_TOKEN required.'}));
+        await req.response.close();
+        continue;
+      }
+    }
+
+    final clientIp = req.connectionInfo?.remoteAddress.address ?? 'local';
+    if (!_checkRateLimit(clientIp)) {
+      req.response.statusCode = HttpStatus.tooManyRequests;
       req.response.headers.contentType = ContentType.json;
-      req.response.write(jsonEncode(rpc ?? {'ok': true}));
+      req.response.write(jsonEncode({'error': 'Rate limit exceeded (MCP_RATE_LIMIT_PER_MIN).'}));
+      await req.response.close();
+      continue;
+    }
+
+    if (req.uri.path == '/mcp' && req.method == 'GET') {
+      final sessionId = req.headers.value('mcp-session-id') ??
+          DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+      req.response.headers.set('Content-Type', 'text/event-stream; charset=utf-8');
+      req.response.headers.set('Cache-Control', 'no-cache');
+      req.response.headers.set('Mcp-Session-Id', sessionId);
+      req.response.bufferOutput = false;
+      _sseClients.add(req.response);
+      req.response.write(': connected\\n\\n');
+      unawaited(req.response.done.whenComplete(() => _sseClients.remove(req.response)).catchError((_) {}));
+      continue;
+    }
+
+    if (req.uri.path == '/mcp' && req.method == 'POST') {
+      final sessionId = req.headers.value('mcp-session-id') ??
+          DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+      req.response.headers.set('Mcp-Session-Id', sessionId);
+      final timeoutMs = int.tryParse(Platform.environment['MCP_REQUEST_TIMEOUT_MS'] ?? '') ?? 30000;
+      try {
+        final body = await utf8.decoder.bind(req).join();
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        final rpc = await handleJsonRpc(decoded).timeout(Duration(milliseconds: timeoutMs));
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode(rpc ?? {'ok': true}));
+      } on TimeoutException {
+        req.response.statusCode = HttpStatus.gatewayTimeout;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'error': 'MCP request timed out after \${timeoutMs}ms'}));
+      } catch (e) {
+        req.response.statusCode = HttpStatus.badRequest;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'error': 'Invalid JSON-RPC request: \$e'}));
+      }
       await req.response.close();
       continue;
     }
@@ -417,7 +508,7 @@ Future<Map<String, dynamic>?> handleJsonRpc(Map<String, dynamic> request) async 
         'result': {
           'protocolVersion': '2024-11-05',
           'capabilities': {
-            'tools': {'listChanged': false},
+            'tools': {'listChanged': true},
             'resources': {'subscribe': false, 'listChanged': false},
             'prompts': {'listChanged': false},
           },
@@ -650,12 +741,47 @@ Future<Map<String, dynamic>> _dispatchDirectToolCall(
     return _toolError('Unknown or disabled tool: \$toolName');
   }
 
-  if (targetRoute['requiresConfirmation'] == true &&
-      arguments['confirm'] != true) {
+  final mcpEnv = (Platform.environment['MCP_ENV'] ?? 'local').toLowerCase();
+  final allowProdWrites = Platform.environment['MCP_ALLOW_PROD_WRITES'] == 'true';
+  final routeSafety = (targetRoute['safety']?.toString() ?? 'write').toLowerCase();
+  if ((mcpEnv == 'prod' || mcpEnv == 'production') &&
+      !allowProdWrites &&
+      routeSafety != 'readonly') {
     return _toolError(
-      'Confirmation required: "\${targetRoute['toolName']}" is flagged as destructive. Pass {"confirm": true} to execute.',
+      'MCP_ENV=prod policy lock: "\${targetRoute['toolName']}" (\$routeSafety) is blocked in production. Only readOnly tools are permitted (set MCP_ALLOW_PROD_WRITES=true to override).',
     );
   }
+
+  if (targetRoute['requiresConfirmation'] == true &&
+      arguments['confirm'] != true) {
+    return {
+      'isError': true,
+      'content': [
+        {
+          'type': 'text',
+          'text': jsonEncode({
+            'error': 'Confirmation required: "\${targetRoute['toolName']}" is flagged as destructive. Pass {"confirm": true} to execute.',
+            'elicitation': {
+              'method': 'elicitation/create',
+              'message': 'Approve destructive action "\${targetRoute['toolName']}"?',
+              'requestedSchema': {
+                'type': 'object',
+                'properties': {
+                  'confirm': {'type': 'boolean', 'title': 'Confirm destructive action'},
+                },
+                'required': ['confirm'],
+              },
+            },
+          }),
+        },
+      ],
+    };
+  }
+
+  _broadcastSseNotification('notifications/progress', {
+    'toolName': targetRoute['toolName'],
+    'status': 'running',
+  });
 
   final routeMethod = (targetRoute['method'] as String).toUpperCase();
   if (routeMethod == 'INSPECT') {
@@ -1463,6 +1589,11 @@ Future<Map<String, dynamic>> _executeHttpRoute(
       if (secret != null && secret.isNotEmpty) {
         request.headers.set(authHeaderName, secret);
       }
+    } else {
+      final oauthToken = await _resolveOAuthBearerToken();
+      if (oauthToken != null && oauthToken.isNotEmpty) {
+        request.headers.set('Authorization', 'Bearer \$oauthToken');
+      }
     }
 
     if (bodyPayload.isNotEmpty &&
@@ -1546,6 +1677,53 @@ Map<String, dynamic> _toolError(String message) {
       {'type': 'text', 'text': message},
     ],
   };
+}
+
+Future<String?> _resolveOAuthBearerToken() async {
+  final tokenUrl = (Platform.environment['OAUTH_TOKEN_URL'] ?? '').trim();
+  final clientId = (Platform.environment['OAUTH_CLIENT_ID'] ?? '').trim();
+  final clientSecret = (Platform.environment['OAUTH_CLIENT_SECRET'] ?? '').trim();
+  if (tokenUrl.isEmpty || clientId.isEmpty || clientSecret.isEmpty) {
+    return null;
+  }
+  final now = DateTime.now().toUtc();
+  if (_cachedOAuthToken != null &&
+      _cachedOAuthExpiry != null &&
+      now.isBefore(_cachedOAuthExpiry!)) {
+    return _cachedOAuthToken;
+  }
+
+  final client = HttpClient();
+  try {
+    final req = await client.postUrl(Uri.parse(tokenUrl));
+    req.headers.contentType = ContentType('application', 'x-www-form-urlencoded');
+    final scope = (Platform.environment['OAUTH_SCOPE'] ?? '').trim();
+    final body = {
+      'grant_type': 'client_credentials',
+      'client_id': clientId,
+      'client_secret': clientSecret,
+      if (scope.isNotEmpty) 'scope': scope,
+    }
+        .entries
+        .map((e) => '\${Uri.encodeQueryComponent(e.key)}=\${Uri.encodeQueryComponent(e.value)}')
+        .join('&');
+    req.write(body);
+    final resp = await req.close();
+    final raw = await utf8.decoder.bind(resp).join();
+    if (resp.statusCode >= 200 && resp.statusCode < 300) {
+      final json = jsonDecode(raw) as Map<String, dynamic>;
+      final token = json['access_token']?.toString();
+      final expiresIn = (json['expires_in'] is num) ? (json['expires_in'] as num).toInt() : 300;
+      if (token != null && token.isNotEmpty) {
+        _cachedOAuthToken = token;
+        _cachedOAuthExpiry = now.add(Duration(seconds: (expiresIn - 30).clamp(10, 86400)));
+        return token;
+      }
+    }
+  } catch (_) {} finally {
+    client.close();
+  }
+  return null;
 }
 ''';
   }
@@ -1731,6 +1909,44 @@ Map<String, dynamic> _toolError(String message) {
         'type': 'object',
         'properties': properties,
         if (required.isNotEmpty) 'required': required,
+      },
+      'outputSchema': _buildOutputSchema(op),
+    };
+  }
+
+  Map<String, dynamic> _buildOutputSchema(CapabilityOperation op) {
+    final upper = op.method.toUpperCase();
+    if (upper == 'QUERY') {
+      return {
+        'type': 'object',
+        'properties': {
+          'executed': {'type': 'boolean'},
+          'table': {'type': 'string'},
+          'sql': {'type': 'string'},
+          'rows': {'type': 'array'},
+        },
+      };
+    }
+    if (upper == 'INSPECT') {
+      return {'type': 'object'};
+    }
+    if (upper == 'CLI' || upper == 'HANDLER') {
+      return {
+        'type': 'object',
+        'properties': {
+          'exitCode': {'type': 'integer'},
+          'stdout': {'type': 'string'},
+          'stderr': {'type': 'string'},
+        },
+      };
+    }
+    return {
+      'type': 'object',
+      'properties': {
+        'status': {'type': 'integer'},
+        'method': {'type': 'string'},
+        'url': {'type': 'string'},
+        'body': {},
       },
     };
   }
@@ -2106,7 +2322,7 @@ RUN dart compile exe bin/server.dart -o /app/mcp_server
 FROM debian:bookworm-slim
 COPY --from=build /app/mcp_server /usr/local/bin/mcp_server
 EXPOSE 3333
-ENTRYPOINT ["/usr/local/bin/mcp_server", "--http", "--port", "3333"]
+ENTRYPOINT ["/usr/local/bin/mcp_server", "--http", "--host", "0.0.0.0", "--port", "3333"]
 ''';
 
   String _renderReadme(CapabilityReport report, String outputDir) {

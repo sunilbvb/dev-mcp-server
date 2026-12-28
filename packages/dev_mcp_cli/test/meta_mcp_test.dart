@@ -286,8 +286,101 @@ void main() {
       );
       expect(apiEvalResp.statusCode, equals(200));
       expect((jsonDecode(apiEvalResp.body)['results'] as Map).keys, contains('lazy'));
+
+      // UiServer export-openapi, rules GET/PUT, and dryRun link
+      final oaResp = await http.post(
+        Uri.parse('$baseUrl/api/export-openapi'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'write': true}),
+      );
+      expect(oaResp.statusCode, equals(200));
+      expect(jsonDecode(oaResp.body)['yaml'], contains('openapi: 3.0.3'));
+
+      final putRuleResp = await http.put(
+        Uri.parse('$baseUrl/api/rules'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'kind': 'http',
+          'toolName': 'get_status_ui',
+          'method': 'GET',
+          'routePath': '/ui-status',
+          'safety': 'readOnly',
+        }),
+      );
+      expect(putRuleResp.statusCode, equals(200));
+      expect(jsonDecode(putRuleResp.body)['yaml'], contains('get_status_ui'));
+
+      final linkResp = await http.post(
+        Uri.parse('$baseUrl/api/link'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'client': 'cursor', 'dryRun': true}),
+      );
+      expect(linkResp.statusCode, equals(200));
+      expect(jsonDecode(linkResp.body)['dryRun'], isTrue);
     } finally {
       await ui.stop();
+    }
+  });
+
+  test('ProjectWatcher detects drift and auto-regenerates while preserving toggles', () {
+    File(p.join(tempProject.path, 'app.js')).writeAsStringSync(
+      "const app = require('express')(); app.get('/v1/a', (req,res)=>res.send('a'));",
+    );
+
+    final watcher = ProjectWatcher();
+    final first = watcher.checkAndRegenerateOnce(tempProject.path);
+    expect(first.regenerated, isTrue);
+    expect(first.operationCount, equals(1));
+
+    // No change -> no regeneration
+    final second = watcher.checkAndRegenerateOnce(tempProject.path);
+    expect(second.regenerated, isFalse);
+
+    // Add a new route -> auto-regenerates
+    File(p.join(tempProject.path, 'app.js')).writeAsStringSync(
+      "const app = require('express')(); app.get('/v1/a', (req,res)=>res.send('a')); app.get('/v1/b', (req,res)=>res.send('b'));",
+    );
+    final third = watcher.checkAndRegenerateOnce(tempProject.path);
+    expect(third.regenerated, isTrue);
+    expect(third.operationCount, equals(2));
+  });
+
+  test('WorkspaceGateway aggregates multiple repos into namespaced tools and routes calls', () async {
+    final apiDir = Directory(p.join(tempProject.path, 'api'))..createSync();
+    File(p.join(apiDir.path, 'app.js')).writeAsStringSync(
+      "const app = require('express')(); app.get('/users', (req,res)=>res.json([]));",
+    );
+    final workerDir = Directory(p.join(tempProject.path, 'worker'))..createSync();
+    File(p.join(workerDir.path, 'README.md')).writeAsStringSync('# Worker Repo\n');
+    File(p.join(workerDir.path, 'job.lua')).writeAsStringSync('print("job")\n');
+
+    final gateway = WorkspaceGateway();
+    await gateway.start([
+      GatewayRepoEntry(alias: 'api', projectPath: apiDir.path),
+      GatewayRepoEntry(alias: 'worker', projectPath: workerDir.path),
+    ]);
+
+    try {
+      final listRes = await gateway.handleJsonRpc({
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'tools/list',
+      });
+      final names = (listRes!['result']['tools'] as List<dynamic>)
+          .map((t) => t['name'] as String)
+          .toList();
+      expect(names, containsAll(['api__list_users', 'worker__inspect_project_overview']));
+
+      final callRes = await gateway.handleJsonRpc({
+        'jsonrpc': '2.0',
+        'id': 2,
+        'method': 'tools/call',
+        'params': {'name': 'worker__inspect_project_overview', 'arguments': {}},
+      });
+      expect(callRes!['result']['isError'], isFalse);
+      expect(callRes['result']['content'][0]['text'], contains('Lua'));
+    } finally {
+      await gateway.stop();
     }
   });
 }

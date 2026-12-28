@@ -198,6 +198,48 @@ class DevMcpApiClient {
     return _decodeJson(res);
   }
 
+  Future<Map<String, dynamic>> linkIde({
+    required String client,
+    String? outputDir,
+    bool includeMetaMcp = true,
+    bool dryRun = false,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/api/link'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'client': client,
+        if (outputDir != null && outputDir.isNotEmpty) 'outputDir': outputDir,
+        'includeMetaMcp': includeMetaMcp,
+        'dryRun': dryRun,
+      }),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<Map<String, dynamic>> exportOpenApi({bool write = true}) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/api/export-openapi'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'write': write}),
+    );
+    return _decodeJson(res);
+  }
+
+  Future<Map<String, dynamic>> fetchRules() async {
+    final res = await http.get(Uri.parse('$baseUrl/api/rules'));
+    return _decodeJson(res);
+  }
+
+  Future<StudioState> saveRule(Map<String, dynamic> payload) async {
+    final res = await http.put(
+      Uri.parse('$baseUrl/api/rules'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode(payload),
+    );
+    return _decodeState(res);
+  }
+
   Future<Map<String, dynamic>> startBridge({
     String? outputDir,
     String? baseUrlOverride,

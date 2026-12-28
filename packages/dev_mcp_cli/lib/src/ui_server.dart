@@ -11,6 +11,7 @@ import 'package:shelf_static/shelf_static.dart';
 import 'ai_discovery.dart';
 import 'chat_agent.dart';
 import 'eval_runner.dart';
+import 'ide_linker.dart';
 import 'mcp_auditor_runner.dart';
 import 'mcp_bridge.dart';
 import 'runtime_utils.dart';
@@ -247,6 +248,22 @@ class UiServer {
 
       if (path == 'api/eval' && request.method == 'POST') {
         return await _handleEval(request);
+      }
+
+      if (path == 'api/link' && request.method == 'POST') {
+        return await _handleLink(request);
+      }
+
+      if (path == 'api/export-openapi' && request.method == 'POST') {
+        return await _handleExportOpenApi(request);
+      }
+
+      if (path == 'api/rules' && request.method == 'GET') {
+        return _handleGetRules();
+      }
+
+      if (path == 'api/rules' && request.method == 'PUT') {
+        return await _handlePutRule(request);
       }
 
       return await _serveStaticOrFallback(request);
@@ -687,6 +704,163 @@ class UiServer {
       geminiApiKey: geminiKey,
     );
     return _jsonResponse(res);
+  }
+
+  Future<Response> _handleLink(Request request) async {
+    final report = _activeReport;
+    if (report == null) {
+      return _jsonResponse({'error': 'Scan and generate a project first.'}, status: 400);
+    }
+    final body = await _readJsonBody(request);
+    final client = (body['client'] as String?)?.trim() ?? 'cursor';
+    final res = IdeLinker().link(
+      client: client,
+      projectPath: report.projectPath,
+      mcpDir: (body['outputDir'] as String?)?.trim(),
+      customConfigPath: (body['configPath'] as String?)?.trim(),
+      includeMetaMcp: body['includeMetaMcp'] == true,
+      dryRun: body['dryRun'] == true,
+    );
+    return _jsonResponse(res.toJson());
+  }
+
+  Future<Response> _handleExportOpenApi(Request request) async {
+    final report = _activeReport;
+    if (report == null) {
+      return _jsonResponse({'error': 'Scan a project first.'}, status: 400);
+    }
+    final body = await _readJsonBody(request);
+    final yaml = OpenApiExporter().toYaml(report);
+    final writeToDisk = body['write'] == true;
+    String? writtenPath;
+    if (writeToDisk && Directory(report.projectPath).existsSync()) {
+      final outPath = (body['outFile'] as String?)?.trim();
+      final target = File(
+        outPath != null && outPath.isNotEmpty
+            ? (p.isAbsolute(outPath) ? outPath : p.join(report.projectPath, outPath))
+            : p.join(report.projectPath, 'openapi.generated.yaml'),
+      );
+      target.writeAsStringSync(yaml);
+      writtenPath = target.path;
+    }
+    return _jsonResponse({
+      'yaml': yaml,
+      if (writtenPath != null) 'writtenPath': writtenPath,
+    });
+  }
+
+  Response _handleGetRules() {
+    final report = _activeReport;
+    if (report == null) {
+      return _jsonResponse({'yaml': '', 'exists': false});
+    }
+    final rulesFile = File(p.join(report.projectPath, '.dev-mcp', 'rules.yaml'));
+    return _jsonResponse({
+      'exists': rulesFile.existsSync(),
+      'path': rulesFile.path,
+      'yaml': rulesFile.existsSync() ? rulesFile.readAsStringSync() : '',
+    });
+  }
+
+  Future<Response> _handlePutRule(Request request) async {
+    final report = _activeReport;
+    if (report == null) {
+      return _jsonResponse({'error': 'Scan a project first.'}, status: 400);
+    }
+    final body = await _readJsonBody(request);
+    final kind = (body['kind']?.toString() ?? 'cli').toLowerCase();
+    final toolName = toSnakeCase(body['toolName']?.toString() ?? '');
+    if (toolName.isEmpty) {
+      return _jsonResponse({'error': 'Missing toolName.'}, status: 400);
+    }
+    final safety = OperationSafety.fromString(body['safety']?.toString() ?? 'readOnly');
+    final summary = body['summary']?.toString().trim().isNotEmpty == true
+        ? body['summary'].toString().trim()
+        : toolName;
+    final description = body['description']?.toString().trim().isNotEmpty == true
+        ? body['description'].toString().trim()
+        : summary;
+
+    late final CapabilityOperation candidate;
+    if (kind == 'handler') {
+      final code = body['code']?.toString() ?? '';
+      final runtime = (body['runtime']?.toString() ?? 'dart').toLowerCase();
+      final ext = switch (runtime) {
+        'python3' || 'python' => '.py',
+        'node' || 'js' => '.js',
+        'bash' || 'sh' => '.sh',
+        _ => '.dart',
+      };
+      final relHandler = '.dev-mcp/handlers/$toolName$ext';
+      if (code.trim().isNotEmpty) {
+        final handlerFile = File(p.join(report.projectPath, relHandler));
+        handlerFile.parent.createSync(recursive: true);
+        handlerFile.writeAsStringSync(code);
+      }
+      candidate = CapabilityOperation(
+        id: 'rules_handler_$toolName',
+        toolName: toolName,
+        method: 'HANDLER',
+        path: 'handler://rules/$toolName',
+        summary: summary,
+        description: description,
+        safety: safety,
+        enabled: safety == OperationSafety.readOnly,
+        requiresConfirmation: safety == OperationSafety.destructive,
+        source: OperationSource.rules,
+        metadata: {'handler': relHandler, 'runtime': runtime},
+      );
+    } else if (kind == 'http') {
+      final method = (body['method']?.toString() ?? 'GET').toUpperCase();
+      final routePath = normalizeRoutePath(body['routePath']?.toString() ?? '/');
+      candidate = CapabilityOperation(
+        id: 'rules_http_$toolName',
+        toolName: toolName,
+        method: method,
+        path: routePath,
+        summary: summary,
+        description: description,
+        safety: safety,
+        enabled: safety == OperationSafety.readOnly,
+        requiresConfirmation: safety == OperationSafety.destructive,
+        source: OperationSource.rules,
+      );
+    } else {
+      final executable = body['executable']?.toString().trim() ?? '';
+      if (executable.isEmpty) {
+        return _jsonResponse({'error': 'Missing executable for CLI rule.'}, status: 400);
+      }
+      final rawArgs = (body['args'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .toList();
+      candidate = CapabilityOperation(
+        id: 'rules_cli_$toolName',
+        toolName: toolName,
+        method: 'CLI',
+        path: 'cli://rules/$toolName',
+        summary: summary,
+        description: description,
+        safety: safety,
+        enabled: safety == OperationSafety.readOnly,
+        requiresConfirmation: safety == OperationSafety.destructive,
+        source: OperationSource.rules,
+        metadata: {'executable': executable, 'baseArgs': rawArgs},
+      );
+    }
+
+    final classified = SafetyClassifier().classify(candidate);
+    final rulesFile = RulesFileManager().upsertOperation(
+      projectPath: report.projectPath,
+      operation: classified,
+    );
+    _activeReport = _scanner.scan(report.projectPath, existingReport: report);
+    _lastArtifacts = null;
+
+    return _jsonResponse({
+      ..._buildStatePayload(),
+      'rulesPath': rulesFile.path,
+      'yaml': rulesFile.readAsStringSync(),
+    });
   }
 
   Future<Map<String, dynamic>> _readJsonBody(Request request) async {

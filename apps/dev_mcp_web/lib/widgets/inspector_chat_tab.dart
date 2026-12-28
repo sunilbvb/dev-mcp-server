@@ -39,7 +39,7 @@ class _InspectorChatTabState extends State<InspectorChatTab> {
   bool _busy = false;
   final List<Map<String, dynamic>> _messages = [];
   List<Map<String, dynamic>> _activity = [];
-  String? _evalSummary;
+  Map<String, dynamic>? _evalResults;
 
   @override
   void initState() {
@@ -195,9 +195,12 @@ class _InspectorChatTabState extends State<InspectorChatTab> {
       final res = await widget.api.runEvals(
         geminiApiKey: _geminiKeyCtrl.text,
       );
+      final resultsMap = Map<String, dynamic>.from(
+        (res['results'] as Map?) ?? const {},
+      );
       setState(() {
-        _evalSummary = const JsonEncoder.withIndent('  ').convert(res['results']);
-        _inspectorOutput = _evalSummary;
+        _evalResults = resultsMap;
+        _inspectorOutput = const JsonEncoder.withIndent('  ').convert(resultsMap);
       });
     } catch (e) {
       setState(() => _inspectorOutput = 'Eval failed: $e');
@@ -328,6 +331,62 @@ class _InspectorChatTabState extends State<InspectorChatTab> {
               ],
             ),
           ),
+          if (_evalResults != null && _evalResults!.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Tool-Selection Eval Comparison (Flat vs. Grouped vs. Lazy)',
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 8,
+                      children: _evalResults!.entries.map((entry) {
+                        final data = Map<String, dynamic>.from(entry.value as Map);
+                        final acc = (data['accuracyPercent'] as num?)?.toDouble() ?? 0.0;
+                        final tokens = data['estimatedTokens'] ?? 0;
+                        final toolsCount = data['toolCount'] ?? 0;
+                        return Container(
+                          width: 220,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF090D16),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: const Color(0xFF1E293B)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                entry.key.toUpperCase(),
+                                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12, color: Color(0xFF38BDF8)),
+                              ),
+                              const SizedBox(height: 4),
+                              LinearProgressIndicator(
+                                value: (acc / 100).clamp(0.0, 1.0),
+                                minHeight: 6,
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${acc.toStringAsFixed(1)}% accuracy | $toolsCount tools | ~$tokens tok',
+                                style: const TextStyle(fontSize: 11.5, color: Color(0xFFCBD5E1)),
+                              ),
+                            ],
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           if (_activity.isNotEmpty) ...[
             const SizedBox(height: 12),
             SizedBox(

@@ -13,6 +13,7 @@ export 'src/scanners/env_scanner.dart';
 export 'src/scanners/express_scanner.dart';
 export 'src/scanners/fastapi_scanner.dart';
 export 'src/scanners/multi_stack_route_scanner.dart';
+export 'src/scanners/openapi_exporter.dart';
 export 'src/scanners/openapi_scanner.dart';
 export 'src/scanners/project_scanner.dart';
 export 'src/scanners/rules_file_manager.dart';

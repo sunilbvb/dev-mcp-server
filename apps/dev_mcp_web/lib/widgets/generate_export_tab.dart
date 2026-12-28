@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:dev_mcp_core/models.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -41,6 +39,8 @@ class _GenerateExportTabState extends State<GenerateExportTab> {
   bool _busy = false;
   String? _statusLog;
   bool _statusOk = true;
+  Map<String, dynamic>? _driftDetails;
+  String? _exportedOpenApi;
 
   @override
   void initState() {
@@ -131,22 +131,70 @@ class _GenerateExportTabState extends State<GenerateExportTab> {
       if (res['hasLock'] != true) {
         setState(() {
           _statusOk = false;
+          _driftDetails = null;
           _statusLog = res['message']?.toString() ?? 'No lockfile yet.';
         });
       } else {
-        final drift = res['drift'] as Map<String, dynamic>;
+        final drift = Map<String, dynamic>.from(res['drift'] as Map);
         final hasDrift = drift['hasDrift'] == true;
         setState(() {
           _statusOk = !hasDrift;
+          _driftDetails = hasDrift ? drift : null;
           _statusLog = hasDrift
-              ? 'DRIFT DETECTED:\n${const JsonEncoder.withIndent('  ').convert(drift)}'
+              ? 'DRIFT DETECTED — see visual diff below.'
               : 'No drift detected. Codebase matches generated capability-report.lock.json.';
         });
       }
     } catch (e) {
       setState(() {
         _statusOk = false;
+        _driftDetails = null;
         _statusLog = 'Drift check failed: $e';
+      });
+    } finally {
+      setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _linkIde(String client) async {
+    setState(() => _busy = true);
+    try {
+      final res = await widget.api.linkIde(
+        client: client,
+        outputDir: _outputDirCtrl.text,
+        includeMetaMcp: true,
+      );
+      setState(() {
+        _statusOk = true;
+        _statusLog =
+            'Linked "${res['serverKey']}" + dev-mcp-control-plane into ${res['client']}:\n${res['configPath']}'
+            '${res['backupPath'] != null ? '\nBackup: ${res['backupPath']}' : ''}';
+      });
+    } catch (e) {
+      setState(() {
+        _statusOk = false;
+        _statusLog = 'Link $client failed: $e';
+      });
+    } finally {
+      setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _exportOpenApi() async {
+    setState(() => _busy = true);
+    try {
+      final res = await widget.api.exportOpenApi(write: true);
+      setState(() {
+        _statusOk = true;
+        _exportedOpenApi = res['yaml']?.toString();
+        _statusLog = res['writtenPath'] != null
+            ? 'Exported OpenAPI 3.0.3 spec -> ${res['writtenPath']}'
+            : 'Generated OpenAPI 3.0.3 YAML preview below.';
+      });
+    } catch (e) {
+      setState(() {
+        _statusOk = false;
+        _statusLog = 'OpenAPI export failed: $e';
       });
     } finally {
       setState(() => _busy = false);
@@ -279,6 +327,29 @@ jobs:
                       icon: const Icon(Icons.verified_user_outlined),
                       label: const Text('Audit MCP'),
                     ),
+                    OutlinedButton.icon(
+                      onPressed: _busy ? null : _exportOpenApi,
+                      icon: const Icon(Icons.description_outlined),
+                      label: const Text('Export OpenAPI'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    const Text(
+                      'One-Click Link IDE:',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Color(0xFF94A3B8)),
+                    ),
+                    for (final client in const ['cursor', 'vscode', 'claude', 'antigravity'])
+                      ActionChip(
+                        avatar: const Icon(Icons.link_rounded, size: 15),
+                        label: Text('Link ${client[0].toUpperCase()}${client.substring(1)}'),
+                        onPressed: _busy ? null : () => _linkIde(client),
+                      ),
                   ],
                 ),
                 if (_statusLog != null) ...[
@@ -305,6 +376,17 @@ jobs:
                         fontSize: 12.5,
                       ),
                     ),
+                  ),
+                ],
+                if (_driftDetails != null) ...[
+                  const SizedBox(height: 12),
+                  _buildDriftDiffCard(_driftDetails!),
+                ],
+                if (_exportedOpenApi != null) ...[
+                  const SizedBox(height: 12),
+                  CopyableCodeCard(
+                    title: 'openapi.generated.yaml',
+                    code: _exportedOpenApi!,
                   ),
                 ],
               ],
@@ -347,6 +429,46 @@ jobs:
           ],
         ],
       ],
+    );
+  }
+
+  Widget _buildDriftDiffCard(Map<String, dynamic> drift) {
+    final added = (drift['added'] as List<dynamic>? ?? const []);
+    final removed = (drift['removed'] as List<dynamic>? ?? const []);
+    final modified = (drift['modified'] as List<dynamic>? ?? const []);
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF090D16),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFF59E0B)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              StatusPill(label: '+ ${added.length} Added', color: const Color(0xFF10B981)),
+              StatusPill(label: '- ${removed.length} Removed', color: const Color(0xFFEF4444)),
+              StatusPill(label: '~ ${modified.length} Modified', color: const Color(0xFFF59E0B)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final item in added.whereType<Map>())
+            Text('+ ${item['method']} ${item['path']} (${item['toolName']})',
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12, color: Color(0xFF34D399))),
+          for (final item in removed.whereType<Map>())
+            Text('- ${item['method']} ${item['path']} (${item['toolName']})',
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12, color: Color(0xFFF87171))),
+          for (final item in modified.whereType<Map>())
+            Text('~ ${(item['current'] as Map?)?['method']} ${(item['current'] as Map?)?['path']}: ${(item['reasons'] as List?)?.join(', ') ?? ''}',
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12, color: Color(0xFFFBBF24))),
+        ],
+      ),
     );
   }
 }

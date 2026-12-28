@@ -170,5 +170,36 @@ void main() {
 
     expect(find.text('Activity (0)'), findsOneWidget);
     expect(find.text('Run Evals'), findsOneWidget);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: GenerateExportTab(
+            api: DevMcpApiClient(baseUrl: 'http://127.0.0.1:4173'),
+            report: report,
+            outputDir: '/tmp/eval_demo/.dev-mcp',
+            clientConfigs: const {'cursor_mcp.json': '{}'},
+            onReportChanged: (_) {},
+            onStateUpdated: (_) {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Export OpenAPI'), findsOneWidget);
+    expect(find.text('Link Cursor'), findsOneWidget);
+    expect(find.text('Link Antigravity'), findsOneWidget);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CapabilityReportTab(
+            report: report,
+            onReportChanged: (_) {},
+            onAddCustomRule: () async {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('+ Custom Rule / Handler'), findsOneWidget);
   });
 }

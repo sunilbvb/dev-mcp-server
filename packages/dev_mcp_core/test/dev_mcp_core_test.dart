@@ -968,4 +968,112 @@ operations:
       proc.kill();
     }
   });
+
+  test('OpenApiExporter generates valid OpenAPI 3.0.3 YAML that OpenApiScanner re-parses cleanly', () {
+    File(p.join(tempDir.path, 'app.js')).writeAsStringSync('''
+const express = require('express');
+const app = express();
+app.get('/orders/:id', (req, res) => res.json({}));
+app.post('/orders', (req, res) => { const { item } = req.body; res.json({ item }); });
+''');
+
+    final report = ProjectScanner().scan(tempDir.path);
+    final yaml = OpenApiExporter().toYaml(report);
+    expect(yaml, contains('openapi: 3.0.3'));
+    expect(yaml, contains('"/orders/{id}":'));
+    expect(yaml, contains('"/orders":'));
+
+    final specDir = Directory(p.join(tempDir.path, 'exported_spec'))..createSync();
+    File(p.join(specDir.path, 'openapi.yaml')).writeAsStringSync(yaml);
+    final rescanned = ProjectScanner().scan(specDir.path);
+    expect(rescanned.detectedStacks, contains('OpenAPI'));
+    expect(rescanned.operations.map((o) => o.path), containsAll(['/orders/{id}', '/orders']));
+  });
+
+  test('Generated HTTP server enforces MCP_AUTH_TOKEN, Mcp-Session-Id, outputSchema, and MCP_ENV=prod policy lock', () async {
+    File(p.join(tempDir.path, 'app.js')).writeAsStringSync('''
+const express = require('express');
+const app = express();
+app.get('/items', (req, res) => res.json([]));
+app.post('/items', (req, res) => res.json({ ok: true }));
+''');
+
+    var report = ProjectScanner().scan(tempDir.path);
+    report = report.copyWith(
+      operations: report.operations.map((o) => o.copyWith(enabled: true)).toList(),
+    );
+    final artifacts = McpServerGenerator().generate(report);
+
+    final freeSocket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final port = freeSocket.port;
+    await freeSocket.close();
+
+    final proc = await Process.start(
+      Platform.resolvedExecutable,
+      ['run', artifacts.serverFile, '--http', '--port', '$port'],
+      environment: {
+        ...Platform.environment,
+        'MCP_AUTH_TOKEN': 'secret-bearer-token',
+        'MCP_ENV': 'prod',
+      },
+    );
+
+    try {
+      final client = HttpClient();
+      // Wait for server to listen on /health
+      var ready = false;
+      for (var i = 0; i < 30; i++) {
+        try {
+          final req = await client.get('127.0.0.1', port, '/health');
+          final resp = await req.close();
+          if (resp.statusCode == 200) {
+            ready = true;
+            await resp.drain<void>();
+            break;
+          }
+        } catch (_) {
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+        }
+      }
+      expect(ready, isTrue);
+
+      // 1. Missing bearer token -> 401
+      final unauthReq = await client.post('127.0.0.1', port, '/mcp');
+      unauthReq.headers.contentType = ContentType.json;
+      unauthReq.write(jsonEncode({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}));
+      final unauthResp = await unauthReq.close();
+      expect(unauthResp.statusCode, equals(401));
+      await unauthResp.drain<void>();
+
+      // 2. Valid bearer token -> 200 + Mcp-Session-Id + outputSchema
+      final listReq = await client.post('127.0.0.1', port, '/mcp');
+      listReq.headers.contentType = ContentType.json;
+      listReq.headers.set('Authorization', 'Bearer secret-bearer-token');
+      listReq.write(jsonEncode({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}));
+      final listResp = await listReq.close();
+      expect(listResp.statusCode, equals(200));
+      expect(listResp.headers.value('mcp-session-id'), isNotEmpty);
+      final listBody = jsonDecode(await utf8.decoder.bind(listResp).join()) as Map<String, dynamic>;
+      final tools = (listBody['result']['tools'] as List<dynamic>).cast<Map<String, dynamic>>();
+      expect(tools.first['outputSchema'], isNotNull);
+
+      // 3. MCP_ENV=prod policy lock blocks POST write tool
+      final writeReq = await client.post('127.0.0.1', port, '/mcp');
+      writeReq.headers.contentType = ContentType.json;
+      writeReq.headers.set('Authorization', 'Bearer secret-bearer-token');
+      writeReq.write(jsonEncode({
+        'jsonrpc': '2.0',
+        'id': 3,
+        'method': 'tools/call',
+        'params': {'name': 'create_items', 'arguments': {}},
+      }));
+      final writeResp = await writeReq.close();
+      final writeBody = jsonDecode(await utf8.decoder.bind(writeResp).join()) as Map<String, dynamic>;
+      expect(writeBody['result']['isError'], isTrue);
+      expect(writeBody['result']['content'][0]['text'], contains('MCP_ENV=prod policy lock'));
+      client.close();
+    } finally {
+      proc.kill();
+    }
+  });
 }

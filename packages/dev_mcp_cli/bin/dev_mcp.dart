@@ -24,6 +24,9 @@ Future<void> main(List<String> arguments) async {
     ..addCommand(_EvalCommand())
     ..addCommand(_LinkCommand())
     ..addCommand(_UnlinkCommand())
+    ..addCommand(_WatchCommand())
+    ..addCommand(_GatewayCommand())
+    ..addCommand(_ExportOpenApiCommand())
     ..addCommand(_DoctorCommand())
     ..addCommand(_BuildCommand());
 
@@ -686,6 +689,147 @@ class _UnlinkCommand extends Command<int> {
     stdout.writeln(
       '${result.dryRun ? '[DRY RUN] ' : ''}${result.action} "${result.serverKey}" (${result.configPath})',
     );
+    return 0;
+  }
+}
+
+class _WatchCommand extends Command<int> {
+  _WatchCommand() {
+    argParser
+      ..addOption('mcp-dir', help: 'Existing .dev-mcp directory.')
+      ..addOption('interval', defaultsTo: '1500', help: 'Poll interval in milliseconds.');
+  }
+
+  @override
+  String get name => 'watch';
+
+  @override
+  String get description =>
+      'Watch a project for route/script/rules changes and auto-regenerate .dev-mcp/.';
+
+  @override
+  Future<int> run() async {
+    final target = argResults!.rest.isNotEmpty ? argResults!.rest.first : '.';
+    final intervalMs = int.tryParse(argResults!['interval'] as String) ?? 1500;
+    final watcher = ProjectWatcher();
+    stdout.writeln('Watching $target every ${intervalMs}ms (Ctrl+C to stop)...');
+    await watcher.watchLoop(
+      projectPath: target,
+      mcpDir: argResults!['mcp-dir'] as String?,
+      interval: Duration(milliseconds: intervalMs.clamp(250, 60000)),
+      onTick: (tick) {
+        if (tick.regenerated) {
+          stdout.writeln(
+            '[${DateTime.now().toIso8601String()}] Regenerated ${tick.outputDir} (${tick.operationCount} operations)',
+          );
+        }
+      },
+    );
+    return 0;
+  }
+}
+
+class _GatewayCommand extends Command<int> {
+  _GatewayCommand() {
+    argParser
+      ..addOption('config', abbr: 'c', help: 'Path to gateway.yaml (defaults to .dev-mcp/gateway.yaml).')
+      ..addOption('repos', help: 'Comma-separated list of alias=path or path entries.')
+      ..addFlag('auto-generate', defaultsTo: true, help: 'Auto-generate .dev-mcp/ for repos missing a server.');
+  }
+
+  @override
+  String get name => 'gateway';
+
+  @override
+  String get description =>
+      'Aggregate multiple repositories into one unified stdio MCP gateway.';
+
+  @override
+  Future<int> run() async {
+    final reposArg = (argResults!['repos'] as String?)?.trim() ?? '';
+    final entries = <GatewayRepoEntry>[];
+
+    if (reposArg.isNotEmpty) {
+      for (final raw in reposArg.split(',')) {
+        final item = raw.trim();
+        if (item.isEmpty) continue;
+        if (item.contains('=')) {
+          final idx = item.indexOf('=');
+          entries.add(
+            GatewayRepoEntry(
+              alias: toSnakeCase(item.substring(0, idx)),
+              projectPath: item.substring(idx + 1).trim(),
+            ),
+          );
+        } else {
+          entries.add(
+            GatewayRepoEntry(
+              alias: toSnakeCase(p.basename(p.absolute(item))),
+              projectPath: item,
+            ),
+          );
+        }
+      }
+    } else {
+      final cfgPath = (argResults!['config'] as String?)?.trim() ??
+          p.join(Directory.current.path, '.dev-mcp', 'gateway.yaml');
+      final cfgFile = File(cfgPath);
+      if (!cfgFile.existsSync()) {
+        stderr.writeln('Pass --repos alias=path,... or create $cfgPath.');
+        return 64;
+      }
+      entries.addAll(WorkspaceGateway.loadConfig(cfgFile));
+    }
+
+    final gateway = WorkspaceGateway();
+    await gateway.start(
+      entries,
+      autoGenerate: argResults!['auto-generate'] as bool,
+    );
+    try {
+      await gateway.serveStdio();
+    } finally {
+      await gateway.stop();
+    }
+    return 0;
+  }
+}
+
+class _ExportOpenApiCommand extends Command<int> {
+  _ExportOpenApiCommand() {
+    argParser
+      ..addOption('out', abbr: 'o', help: 'Output OpenAPI YAML file (defaults to <project>/openapi.generated.yaml).')
+      ..addFlag('stdout', help: 'Print OpenAPI YAML to stdout instead of writing a file.', negatable: false);
+  }
+
+  @override
+  String get name => 'export-openapi';
+
+  @override
+  String get description =>
+      'Export discovered HTTP routes from any codebase to an OpenAPI 3.0.3 YAML spec.';
+
+  @override
+  Future<int> run() async {
+    final target = argResults!.rest.isNotEmpty ? argResults!.rest.first : '.';
+    final absDir = p.normalize(p.absolute(target));
+    final report = ProjectScanner().scan(absDir);
+    final yaml = OpenApiExporter().toYaml(report);
+
+    if (argResults!['stdout'] as bool) {
+      stdout.write(yaml);
+      return 0;
+    }
+
+    final outPath = (argResults!['out'] as String?)?.trim();
+    final targetFile = File(
+      outPath != null && outPath.isNotEmpty
+          ? p.normalize(p.absolute(outPath))
+          : p.join(absDir, 'openapi.generated.yaml'),
+    );
+    targetFile.parent.createSync(recursive: true);
+    targetFile.writeAsStringSync(yaml);
+    stdout.writeln('Exported OpenAPI spec -> ${targetFile.path}');
     return 0;
   }
 }

@@ -9,12 +9,14 @@ class CapabilityReportTab extends StatefulWidget {
     required this.report,
     required this.onReportChanged,
     this.onScaffoldSuggestion,
+    this.onAddCustomRule,
   });
 
   final CapabilityReport report;
   final ValueChanged<CapabilityReport> onReportChanged;
   final Future<void> Function(StructureSuggestion suggestion)?
       onScaffoldSuggestion;
+  final Future<void> Function()? onAddCustomRule;
 
   @override
   State<CapabilityReportTab> createState() => _CapabilityReportTabState();
@@ -460,6 +462,12 @@ class _CapabilityReportTabState extends State<CapabilityReportTab> {
           onPressed: () => _applyPreset((_) => false),
           child: const Text('Disable All'),
         ),
+        if (widget.onAddCustomRule != null)
+          FilledButton.tonalIcon(
+            onPressed: widget.onAddCustomRule,
+            icon: const Icon(Icons.add_circle_outline_rounded, size: 16),
+            label: const Text('+ Custom Rule / Handler'),
+          ),
       ],
     );
   }

@@ -569,6 +569,7 @@ class _StudioHomePageState extends State<StudioHomePage> {
                             _api.saveReport(updated);
                           },
                           onScaffoldSuggestion: _previewAndScaffold,
+                          onAddCustomRule: _openCustomRuleDialog,
                         ),
                         WorkflowGroupsTab(
                           report: report,
@@ -603,6 +604,195 @@ class _StudioHomePageState extends State<StudioHomePage> {
         ),
       ),
     );
+  }
+
+  Future<void> _openCustomRuleDialog() async {
+    var kind = 'http';
+    var safety = 'readOnly';
+    var method = 'GET';
+    var runtime = 'dart';
+    final nameCtrl = TextEditingController();
+    final summaryCtrl = TextEditingController();
+    final pathCtrl = TextEditingController(text: '/custom/check');
+    final exeCtrl = TextEditingController(text: 'bash');
+    final argsCtrl = TextEditingController();
+    final codeCtrl = TextEditingController(
+      text: "import 'dart:convert';\nimport 'dart:io';\nvoid main() {\n  final input = jsonDecode(stdin.readLineSync() ?? '{}');\n  print(jsonEncode({'isError': false, 'content': [{'type': 'text', 'text': 'ok: \$input'}]}));\n}",
+    );
+
+    final submitted = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDlg) => AlertDialog(
+          title: const Text('Add Custom Rule or Handler (.dev-mcp/rules.yaml)'),
+          content: SizedBox(
+            width: 540,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          initialValue: kind,
+                          decoration: const InputDecoration(labelText: 'Kind', isDense: true),
+                          items: const [
+                            DropdownMenuItem(value: 'http', child: Text('HTTP Route')),
+                            DropdownMenuItem(value: 'cli', child: Text('CLI Command')),
+                            DropdownMenuItem(value: 'handler', child: Text('Custom Handler Script')),
+                          ],
+                          onChanged: (v) => setDlg(() => kind = v ?? 'http'),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          initialValue: safety,
+                          decoration: const InputDecoration(labelText: 'Safety', isDense: true),
+                          items: const [
+                            DropdownMenuItem(value: 'readOnly', child: Text('Read-only')),
+                            DropdownMenuItem(value: 'write', child: Text('Write')),
+                            DropdownMenuItem(value: 'destructive', child: Text('Destructive')),
+                          ],
+                          onChanged: (v) => setDlg(() => safety = v ?? 'readOnly'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: nameCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Tool Name (snake_case)',
+                      hintText: 'check_custom_health',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: summaryCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Summary / Description',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  if (kind == 'http')
+                    Row(
+                      children: [
+                        SizedBox(
+                          width: 120,
+                          child: DropdownButtonFormField<String>(
+                            initialValue: method,
+                            decoration: const InputDecoration(labelText: 'Method', isDense: true),
+                            items: const ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
+                                .map((m) => DropdownMenuItem(value: m, child: Text(m)))
+                                .toList(),
+                            onChanged: (v) => setDlg(() => method = v ?? 'GET'),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: TextField(
+                            controller: pathCtrl,
+                            decoration: const InputDecoration(labelText: 'Route Path', isDense: true),
+                          ),
+                        ),
+                      ],
+                    )
+                  else if (kind == 'cli')
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: exeCtrl,
+                            decoration: const InputDecoration(labelText: 'Executable', isDense: true),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: TextField(
+                            controller: argsCtrl,
+                            decoration: const InputDecoration(
+                              labelText: 'Args (space-separated)',
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  else ...[
+                    DropdownButtonFormField<String>(
+                      initialValue: runtime,
+                      decoration: const InputDecoration(labelText: 'Handler Runtime', isDense: true),
+                      items: const [
+                        DropdownMenuItem(value: 'dart', child: Text('Dart (.dart)')),
+                        DropdownMenuItem(value: 'python3', child: Text('Python (.py)')),
+                        DropdownMenuItem(value: 'node', child: Text('Node.js (.js)')),
+                        DropdownMenuItem(value: 'bash', child: Text('Bash (.sh)')),
+                      ],
+                      onChanged: (v) => setDlg(() => runtime = v ?? 'dart'),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: codeCtrl,
+                      maxLines: 6,
+                      style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                      decoration: const InputDecoration(
+                        labelText: 'Handler Script Code',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Save & Re-Scan'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (submitted == true && nameCtrl.text.trim().isNotEmpty) {
+      setState(() => _loading = true);
+      try {
+        final state = await _api.saveRule({
+          'kind': kind,
+          'toolName': nameCtrl.text.trim(),
+          'summary': summaryCtrl.text.trim(),
+          'safety': safety,
+          if (kind == 'http') ...{
+            'method': method,
+            'routePath': pathCtrl.text.trim(),
+          } else if (kind == 'cli') ...{
+            'executable': exeCtrl.text.trim(),
+            'args': argsCtrl.text
+                .trim()
+                .split(RegExp(r'\s+'))
+                .where((e) => e.isNotEmpty)
+                .toList(),
+          } else ...{
+            'runtime': runtime,
+            'code': codeCtrl.text,
+          },
+        });
+        _applyState(state);
+      } catch (e) {
+        setState(() => _error = 'Failed to save custom rule: $e');
+      } finally {
+        setState(() => _loading = false);
+      }
+    }
   }
 
   Widget _buildEmptyState() {
