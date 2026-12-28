@@ -1,5 +1,6 @@
 export 'models.dart';
 export 'src/drift/drift_detector.dart';
+export 'src/generator/mcp_docs_generator.dart';
 export 'src/generator/mcp_server_generator.dart';
 export 'src/grouping/workflow_grouper.dart';
 export 'src/safety/mcp_server_auditor.dart';

@@ -896,6 +896,51 @@ app.delete('/notes/:id', (req, res) => res.status(204).end());
     }
   });
 
+  test('McpDocsGenerator writes portable docs/MCP.md and idempotent README pointer block', () {
+    File(p.join(tempDir.path, 'README.md')).writeAsStringSync('# Sample App\n');
+    File(p.join(tempDir.path, '.gitignore')).writeAsStringSync('.cache/\ncustom_ignored/\n');
+    Directory(p.join(tempDir.path, '.cache', 'thumbs')).createSync(recursive: true);
+    File(p.join(tempDir.path, '.cache', 'thumbs', 'secret_thumb.jpg')).writeAsStringSync('x');
+    Directory(p.join(tempDir.path, 'custom_ignored')).createSync(recursive: true);
+    File(p.join(tempDir.path, 'custom_ignored', 'noise.txt')).writeAsStringSync('x');
+    File(p.join(tempDir.path, 'app.js')).writeAsStringSync('''
+const express = require('express');
+const app = express();
+app.get('/api/notes', (req, res) => res.json([]));
+app.delete('/api/notes/:id', (req, res) => res.status(204).end());
+''');
+
+    final overview = UniversalFallbackScanner.collectSafeRepoOverview(tempDir);
+    final files = (overview['files'] as List).cast<String>();
+    expect(files.any((f) => f.contains('.cache')), isFalse);
+    expect(files.any((f) => f.contains('custom_ignored')), isFalse);
+
+    var report = ProjectScanner().scan(tempDir.path);
+    report = report.copyWith(
+      useLazyTools: true,
+      operations: report.operations.map((o) => o.copyWith(enabled: true)).toList(),
+    );
+
+    final docsGen = McpDocsGenerator();
+    final docsFile = docsGen.writeDocs(report);
+    expect(docsFile.existsSync(), isTrue);
+    final md = docsFile.readAsStringSync();
+    expect(md, contains('<REPO_PATH>/.dev-mcp/bin/server.dart'));
+    expect(md, isNot(contains(tempDir.path)));
+    expect(md, contains('Lazy Discovery Tools'));
+    expect(md, contains('`[R]`'));
+    expect(md, contains('`[D!]`'));
+
+    // Idempotent README pointer block
+    final readme1 = docsGen.updateReadme(report)!;
+    final content1 = readme1.readAsStringSync();
+    expect(content1, contains(McpDocsGenerator.readmeStartMarker));
+    expect(content1, contains('docs/MCP.md'));
+    docsGen.updateReadme(report);
+    final content2 = readme1.readAsStringSync();
+    expect(content2, equals(content1));
+  });
+
   test('Preserved custom handlers, DB schema resources, gRPC ops, and DevLoopProfileBuilder work end-to-end', () async {
     Directory(p.join(tempDir.path, '.dev-mcp', 'handlers')).createSync(recursive: true);
     File(p.join(tempDir.path, '.dev-mcp', 'handlers', 'echo_custom.dart')).writeAsStringSync('''
@@ -1074,6 +1119,64 @@ app.post('/items', (req, res) => res.json({ ok: true }));
       client.close();
     } finally {
       proc.kill();
+    }
+  });
+
+  test('auditor ignores secret reference suffixes while still flagging raw secrets', () {
+    final auditor = McpServerAuditor();
+    final report = auditor.audit(
+      initializeResult: {
+        'protocolVersion': '2024-11-05',
+        'serverInfo': {'name': 'ref-safe-mcp'},
+      },
+      tools: [
+        {
+          'name': 'unlock_pdf',
+          'description': 'Unlocks a PDF using an env var name or passwords file path.',
+          'annotations': {'readOnlyHint': false, 'destructiveHint': false},
+          'inputSchema': {
+            'type': 'object',
+            'properties': {
+              'password_env': {'type': 'string'},
+              'passwords_file': {'type': 'string'},
+              'api_key_env': {'type': 'string'},
+              'password': {'type': 'string'},
+            },
+          },
+        },
+      ],
+    );
+    final secretFindings =
+        report.findings.where((f) => f.code == 'secret_in_tool_arguments').toList();
+    expect(secretFindings, hasLength(1));
+    expect(secretFindings.first.message, contains('"password"'));
+  });
+
+  test('explicit rules.yaml handler safety is respected and handler scripts are skipped from CLI discovery', () {
+    final tempDir = Directory.systemTemp.createTempSync('dev_mcp_handler_rules_');
+    try {
+      File(p.join(tempDir.path, 'handler.py')).writeAsStringSync(
+        'if __name__ == "__main__":\n    print("ok")\n',
+      );
+      Directory(p.join(tempDir.path, '.dev-mcp')).createSync(recursive: true);
+      File(p.join(tempDir.path, '.dev-mcp', 'rules.yaml')).writeAsStringSync('''
+operations:
+  - kind: handler
+    toolName: remove_permissions
+    summary: Strip restrictions
+    safety: write
+    handler: handler.py
+''');
+      final report = ProjectScanner().scan(tempDir.path);
+      final handlerOp = report.operations.firstWhere((o) => o.toolName == 'remove_permissions');
+      expect(handlerOp.safety, equals(OperationSafety.write));
+      expect(handlerOp.requiresConfirmation, isFalse);
+      expect(
+        report.operations.where((o) => o.path == 'cli://python-script/handler.py'),
+        isEmpty,
+      );
+    } finally {
+      tempDir.deleteSync(recursive: true);
     }
   });
 }

@@ -16,6 +16,7 @@ Future<void> main(List<String> arguments) async {
     ..addCommand(_ScanCommand())
     ..addCommand(_InitCommand())
     ..addCommand(_GenerateCommand())
+    ..addCommand(_DocsCommand())
     ..addCommand(_CheckCommand())
     ..addCommand(_RegenerateCommand())
     ..addCommand(_UiCommand())
@@ -250,6 +251,8 @@ class _GenerateCommand extends Command<int> {
       )
       ..addFlag('grouped', help: 'Expose grouped workflow tools instead of per-endpoint tools.', negatable: false)
       ..addFlag('lazy-tools', help: 'Expose 3 constant-overhead lazy discovery tools (search_tools, get_tool_schema, invoke_tool).', negatable: false)
+      ..addFlag('write-docs', help: 'Write commit-safe portable docs/MCP.md outside .dev-mcp/.', negatable: false)
+      ..addFlag('update-readme', help: 'Insert/update an idempotent MCP pointer block in README.md.', negatable: false)
       ..addOption('profile', help: 'Optional capability profile (e.g. coding-agent to include git_changed, test_affected, app_start/logs/stop, verify_live_contract).')
       ..addFlag(
         'ai-discover',
@@ -370,12 +373,71 @@ class _GenerateCommand extends Command<int> {
       outputDir: argResults!['out'] as String?,
     );
 
+    if (argResults!['write-docs'] as bool) {
+      final docsFile = McpDocsGenerator().writeDocs(report);
+      stdout.writeln('  Docs:       ${docsFile.path}');
+    }
+    if (argResults!['update-readme'] as bool) {
+      final readmeFile = McpDocsGenerator().updateReadme(report);
+      if (readmeFile != null) {
+        stdout.writeln('  README:     ${readmeFile.path} (updated)');
+      }
+    }
+
     _printCapabilitySummary(report);
     stdout.writeln('\nGenerated MCP server at: ${artifacts.outputDir}');
     stdout.writeln('  Server:     ${artifacts.serverFile}');
     stdout.writeln('  Smoke test: ${artifacts.smokeTestFile}');
     stdout.writeln('  Agent guide:${p.join(artifacts.outputDir, 'AGENTS.md')}');
     stdout.writeln('  Configs:    ${p.join(artifacts.outputDir, 'configs')}');
+    return 0;
+  }
+}
+
+class _DocsCommand extends Command<int> {
+  _DocsCommand() {
+    argParser
+      ..addOption('report', help: 'Path to an existing capability-report.json.')
+      ..addOption('out', abbr: 'o', help: 'Output Markdown path (default: <project>/docs/MCP.md).')
+      ..addFlag('update-readme', help: 'Insert/update an idempotent MCP pointer block in README.md.', negatable: false);
+  }
+
+  @override
+  String get name => 'docs';
+
+  @override
+  String get description => 'Generate portable, commit-safe docs/MCP.md for a project.';
+
+  @override
+  Future<int> run() async {
+    final path = argResults!.rest.isNotEmpty ? argResults!.rest.first : '.';
+    final reportOption = argResults!['report'] as String?;
+    final outOption = argResults!['out'] as String?;
+
+    final defaultReport = File(p.join(p.normalize(p.absolute(path)), '.dev-mcp', 'capability-report.json'));
+    final CapabilityReport report;
+    if (reportOption != null) {
+      report = CapabilityReport.fromJson(
+        jsonDecode(File(reportOption).readAsStringSync()) as Map<String, dynamic>,
+      );
+    } else if (defaultReport.existsSync()) {
+      report = CapabilityReport.fromJson(
+        jsonDecode(defaultReport.readAsStringSync()) as Map<String, dynamic>,
+      );
+    } else {
+      report = ProjectScanner().scan(path);
+    }
+
+    final gen = McpDocsGenerator();
+    final docsFile = gen.writeDocs(report, outPath: outOption);
+    stdout.writeln('Generated MCP docs: ${docsFile.path}');
+    if (argResults!['update-readme'] as bool) {
+      final relDocs = p.relative(docsFile.path, from: report.projectPath).replaceAll('\\', '/');
+      final readme = gen.updateReadme(report, docsRelativePath: relDocs);
+      if (readme != null) {
+        stdout.writeln('Updated README pointer: ${readme.path}');
+      }
+    }
     return 0;
   }
 }
