@@ -652,12 +652,74 @@ Future<Map<String, dynamic>> _dispatchToolCall(
   return result;
 }
 
+const Set<String> _lazySearchStopWords = {
+  'a', 'an', 'the', 'of', 'for', 'to', 'in', 'on', 'at', 'by', 'with', 'from',
+  'is', 'are', 'was', 'were', 'be', 'my', 'me', 'i', 'you', 'your', 'this',
+  'that', 'these', 'those', 'it', 'and', 'or', 'can', 'could', 'please',
+  'show', 'check', 'get', 'list', 'find', 'give', 'tell', 'what', 'which',
+  'where', 'how', 'last', 'performed', 'operation', 'operations', 'item', 'items',
+  'all', 'any', 'into', 'about', 'does', 'do', 'did',
+};
+
+const Map<String, List<String>> _lazySearchSynonyms = {
+  'shrunk': ['shrink', 'compress', 'compression', 'size', 'hevc', 'history'],
+  'shrink': ['shrink', 'compress', 'compression', 'history'],
+  'shrank': ['shrink', 'compress', 'history'],
+  'compress': ['shrink', 'compress', 'resize', 'hevc'],
+  'compressed': ['shrink', 'compress', 'history'],
+  'compression': ['shrink', 'compress', 'history'],
+  'log': ['logs', 'log', 'history', 'audit', 'recent', 'diagnostics'],
+  'logs': ['logs', 'log', 'history', 'audit', 'recent', 'diagnostics'],
+  'history': ['history', 'log', 'logs', 'audit', 'recent'],
+  'audit': ['audit', 'history', 'logs', 'log'],
+  'background': ['jobs', 'job', 'status', 'progress', 'running', 'indexer', 'batch'],
+  'process': ['jobs', 'job', 'status', 'progress', 'running', 'indexer', 'batch'],
+  'processes': ['jobs', 'job', 'status', 'progress', 'running', 'indexer', 'batch'],
+  'job': ['jobs', 'job', 'status', 'progress', 'running', 'batch'],
+  'jobs': ['jobs', 'job', 'status', 'progress', 'running', 'batch'],
+  'task': ['jobs', 'job', 'status', 'running'],
+  'tasks': ['jobs', 'job', 'status', 'running'],
+  'running': ['jobs', 'job', 'status', 'running', 'indexer'],
+  'progress': ['jobs', 'status', 'progress', 'indexer'],
+  'blank': ['diagnostics', 'missing', 'preview', 'thumbnail', 'full', 'health'],
+  'missing': ['diagnostics', 'missing', 'preview', 'original', 'health'],
+  'broken': ['diagnostics', 'missing', 'preview', 'health', 'logs'],
+  'diagnostic': ['diagnostics', 'health', 'summary', 'stats'],
+  'diagnostics': ['diagnostics', 'health', 'summary', 'stats'],
+  'health': ['diagnostics', 'health', 'summary', 'wins'],
+  'face': ['face', 'faces', 'people', 'person', 'cluster', 'clusters', 'discover'],
+  'faces': ['face', 'faces', 'people', 'person', 'cluster', 'clusters', 'discover'],
+  'person': ['people', 'person', 'face', 'alias', 'rename', 'tag'],
+  'people': ['people', 'person', 'face', 'alias', 'rename', 'tag'],
+  'nickname': ['alias', 'rename', 'people', 'tag'],
+  'nicknames': ['alias', 'rename', 'people', 'tag'],
+  'aliases': ['alias', 'rename', 'people', 'tag'],
+  'outfit': ['search', 'nl', 'visual', 'index'],
+  'shirt': ['search', 'nl', 'visual', 'index'],
+  'tshirt': ['search', 'nl', 'visual', 'index'],
+  'color': ['search', 'nl', 'visual', 'index'],
+  'blink': ['search', 'nl', 'visual', 'index'],
+  'blinking': ['search', 'nl', 'visual', 'index'],
+  'smile': ['search', 'nl', 'best', 'moments'],
+  'smiling': ['search', 'nl', 'best', 'moments'],
+  'album': ['album', 'albums', 'suggestions', 'photos'],
+  'albums': ['album', 'albums', 'suggestions', 'photos'],
+  'serial': ['photos', 'album', 'sort'],
+  'date': ['date', 'dates', 'whatsapp', 'timezone', 'exif'],
+  'timezone': ['timezone', 'date', 'shift'],
+  'whatsapp': ['whatsapp', 'date', 'rescue'],
+  'backup': ['backup', 'vault', 'cloud', 'export'],
+  'duplicate': ['duplicate', 'duplicates', 'clusters', 'exact'],
+  'duplicates': ['duplicate', 'duplicates', 'clusters', 'exact'],
+};
+
 Map<String, dynamic> _handleLazySearch(Map<String, dynamic> arguments) {
-  final query = (arguments['query']?.toString() ?? '').trim().toLowerCase();
+  final rawQuery = (arguments['query']?.toString() ?? '').trim().toLowerCase();
   final safetyFilter = (arguments['safety']?.toString() ?? '').trim().toLowerCase();
-  final matches = catalogTools.where((t) {
-    final name = (t['name']?.toString() ?? '').toLowerCase();
-    final desc = (t['description']?.toString() ?? '').toLowerCase();
+  final rawLimit = arguments['limit'];
+  final maxResults = rawLimit is num ? rawLimit.toInt().clamp(1, 200) : (rawQuery.isEmpty ? 200 : 25);
+
+  final filteredPool = catalogTools.where((t) {
     final ann = (t['annotations'] as Map?) ?? const {};
     if (safetyFilter.isNotEmpty) {
       if (safetyFilter == 'readonly' && ann['readOnlyHint'] != true) return false;
@@ -667,13 +729,101 @@ Map<String, dynamic> _handleLazySearch(Map<String, dynamic> arguments) {
         return false;
       }
     }
-    if (query.isEmpty) return true;
-    return name.contains(query) || desc.contains(query);
-  }).map((t) => {
-        'name': t['name'],
-        'description': t['description'],
-        'annotations': t['annotations'],
-      }).toList();
+    return true;
+  }).toList();
+
+  if (rawQuery.isEmpty) {
+    final all = filteredPool
+        .map((t) => {
+              'name': t['name'],
+              'description': t['description'],
+              'annotations': t['annotations'],
+            })
+        .toList();
+    return {
+      'isError': false,
+      'content': [
+        {
+          'type': 'text',
+          'text': jsonEncode({
+            'totalCatalogTools': catalogTools.length,
+            'matchedCount': all.length,
+            'tools': all,
+          }),
+        },
+      ],
+    };
+  }
+
+  final rawTokens = rawQuery
+      .split(RegExp(r'[^a-z0-9_]+'))
+      .where((tok) => tok.isNotEmpty)
+      .toList();
+  final meaningful = rawTokens.where((tok) => !_lazySearchStopWords.contains(tok)).toList();
+  final tokens = meaningful.isNotEmpty ? meaningful : rawTokens;
+
+  final scored = <Map<String, Object>>[];
+  for (final t in filteredPool) {
+    final name = (t['name']?.toString() ?? '').toLowerCase();
+    final desc = (t['description']?.toString() ?? '').toLowerCase();
+    final ann = (t['annotations'] as Map?) ?? const {};
+
+    double score = 0;
+    if (name.contains(rawQuery)) {
+      score += 120;
+    } else if (desc.contains(rawQuery)) {
+      score += 70;
+    }
+
+    int tokenHits = 0;
+    for (final tok in tokens) {
+      final variants = <String>{tok, ...(_lazySearchSynonyms[tok] ?? const [])};
+      var matchedDirect = false;
+      var matchedSyn = false;
+      if (name.contains(tok)) {
+        score += 24;
+        matchedDirect = true;
+      } else if (desc.contains(tok)) {
+        score += 12;
+        matchedDirect = true;
+      } else {
+        for (final v in variants) {
+          if (v == tok) continue;
+          if (name.contains(v)) {
+            score += 14;
+            matchedSyn = true;
+            break;
+          } else if (desc.contains(v)) {
+            score += 7;
+            matchedSyn = true;
+            break;
+          }
+        }
+      }
+      if (matchedDirect || matchedSyn) tokenHits++;
+    }
+
+    if (score <= 0) continue;
+    // Coverage bonus so tools matching multiple words from a user question float straight to #1.
+    if (tokens.isNotEmpty) {
+      score += (tokenHits / tokens.length) * 30;
+    }
+    if (ann['readOnlyHint'] == true) score += 2;
+    scored.add({'score': score, 'tool': t});
+  }
+
+  scored.sort((a, b) => (b['score'] as double).compareTo(a['score'] as double));
+  final matches = scored
+      .take(maxResults)
+      .map((entry) {
+        final t = entry['tool'] as Map<String, dynamic>;
+        return {
+          'name': t['name'],
+          'description': t['description'],
+          'annotations': t['annotations'],
+        };
+      })
+      .toList();
 
   return {
     'isError': false,
@@ -683,6 +833,7 @@ Map<String, dynamic> _handleLazySearch(Map<String, dynamic> arguments) {
         'text': jsonEncode({
           'totalCatalogTools': catalogTools.length,
           'matchedCount': matches.length,
+          'queryTokens': tokens,
           'tools': matches,
         }),
       },
@@ -862,6 +1013,63 @@ Map<String, dynamic> _executeInspectTool(Map<String, dynamic> route) {
   };
 }
 
+String _redactTextSecrets(String text) {
+  var out = text.replaceAllMapped(
+    RegExp(r'(Bearer\\s+)[A-Za-z0-9._\\-~+/=]{6,}', caseSensitive: false),
+    (m) => '\${m.group(1)}[REDACTED]',
+  );
+  for (final key in requiredEnvVars) {
+    final val = Platform.environment[key] ?? '';
+    if (val.length >= 6) {
+      out = out.replaceAll(val, '[REDACTED:\$key]');
+    }
+  }
+  return out;
+}
+
+String _truncateOutput(String text) {
+  final maxBytes = int.tryParse(Platform.environment['MCP_MAX_OUTPUT_BYTES'] ?? '') ?? 65536;
+  if (maxBytes <= 0 || text.length <= maxBytes) return text;
+  final omitted = text.length - maxBytes;
+  return '\${text.substring(0, maxBytes)}\\n... [truncated \$omitted chars; set MCP_MAX_OUTPUT_BYTES to adjust]';
+}
+
+Duration _toolTimeout() {
+  final ms = int.tryParse(Platform.environment['MCP_TOOL_TIMEOUT_MS'] ?? '') ?? 30000;
+  return Duration(milliseconds: ms.clamp(1000, 300000));
+}
+
+String? _validateParamType(String name, String expectedType, dynamic value) {
+  if (value == null) return null;
+  switch (expectedType.toLowerCase()) {
+    case 'integer':
+    case 'int':
+      if (value is! int && int.tryParse(value.toString()) == null) {
+        return 'Parameter "\$name" must be an integer.';
+      }
+    case 'number':
+    case 'double':
+    case 'float':
+      if (value is! num && double.tryParse(value.toString()) == null) {
+        return 'Parameter "\$name" must be a number.';
+      }
+    case 'boolean':
+    case 'bool':
+      if (value is! bool &&
+          value.toString().toLowerCase() != 'true' &&
+          value.toString().toLowerCase() != 'false') {
+        return 'Parameter "\$name" must be a boolean.';
+      }
+    case 'array':
+    case 'list':
+      if (value is! List) return 'Parameter "\$name" must be an array.';
+    case 'object':
+    case 'map':
+      if (value is! Map) return 'Parameter "\$name" must be an object.';
+  }
+  return null;
+}
+
 Future<Map<String, dynamic>> _executeCliCommand(
   Map<String, dynamic> route,
   Map<String, dynamic> arguments,
@@ -913,7 +1121,7 @@ Future<Map<String, dynamic>> _executeCliCommand(
           ? effectiveWorkingDir
           : (Directory(projectRootPath).existsSync() ? projectRootPath : null),
       runInShell: Platform.isWindows,
-    );
+    ).timeout(_toolTimeout());
     return {
       'isError': result.exitCode != 0,
       'content': [
@@ -921,14 +1129,16 @@ Future<Map<String, dynamic>> _executeCliCommand(
           'type': 'text',
           'text': jsonEncode({
             'exitCode': result.exitCode,
-            'stdout': result.stdout.toString(),
-            'stderr': result.stderr.toString(),
+            'stdout': _truncateOutput(_redactTextSecrets(result.stdout.toString())),
+            'stderr': _truncateOutput(_redactTextSecrets(result.stderr.toString())),
           }),
         },
       ],
     };
+  } on TimeoutException {
+    return _toolError('CLI command \$executable timed out after \${_toolTimeout().inMilliseconds}ms.');
   } catch (e) {
-    return _toolError('Failed to run CLI command \$executable: \$e');
+    return _toolError('Failed to run CLI command \$executable: \${_redactTextSecrets(e.toString())}');
   }
 }
 
@@ -1510,7 +1720,16 @@ Future<Map<String, dynamic>> _executeHttpRoute(
   Map<String, dynamic> route,
   Map<String, dynamic> arguments,
 ) async {
-  final baseUrl = Platform.environment['BASE_URL'] ?? defaultBaseUrl;
+  final meta = Map<String, dynamic>.from((route['metadata'] as Map?) ?? const {});
+  final sourceService = (meta['sourceService']?.toString() ?? '').trim();
+  final serviceEnvKey = sourceService.isNotEmpty
+      ? 'BASE_URL_\${sourceService.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]+'), '_')}'
+      : '';
+  final baseUrl = (serviceEnvKey.isNotEmpty && (Platform.environment[serviceEnvKey] ?? '').isNotEmpty)
+      ? Platform.environment[serviceEnvKey]!
+      : ((meta['sourceBaseUrl']?.toString() ?? '').isNotEmpty
+          ? meta['sourceBaseUrl'].toString()
+          : (Platform.environment['BASE_URL'] ?? defaultBaseUrl));
   var resolvedPath = route['path'] as String;
   final queryParams = <String, String>{};
   final bodyPayload = <String, dynamic>{};
@@ -1541,6 +1760,10 @@ Future<Map<String, dynamic>> _executeHttpRoute(
       return _toolError('Missing required \$location parameter: \$name');
     }
     if (value == null) continue;
+    final typeError = _validateParamType(name, (param['type']?.toString() ?? 'string'), value);
+    if (typeError != null) {
+      return _toolError(typeError);
+    }
 
     switch (location) {
       case 'path':
@@ -1602,8 +1825,9 @@ Future<Map<String, dynamic>> _executeHttpRoute(
       request.write(jsonEncode(bodyPayload));
     }
 
-    final response = await request.close();
-    final responseBody = await utf8.decoder.bind(response).join();
+    final response = await request.close().timeout(_toolTimeout());
+    final rawResponseBody = await utf8.decoder.bind(response).join().timeout(_toolTimeout());
+    final responseBody = _truncateOutput(_redactTextSecrets(rawResponseBody));
     final isError = response.statusCode >= 400;
     final recoveryHints = <String>[];
     if (response.statusCode == 401 || response.statusCode == 403) {

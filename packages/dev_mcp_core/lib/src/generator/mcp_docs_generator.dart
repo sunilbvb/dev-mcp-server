@@ -308,9 +308,31 @@ $readmeEndMarker''';
   }
 
   List<String> _buildExamplePrompts(CapabilityReport report, List<String> categories) {
+    final enabled = report.operations.where((o) => o.enabled).toList();
+    final paths = enabled.map((o) => o.path.toLowerCase()).toList();
     final prompts = <String>[
       'Search all available tools in ${report.projectName} and summarize what you can inspect.',
     ];
+
+    if (paths.any((p) => p.contains('shrink') && p.contains('history'))) {
+      prompts.add('Check the logs/history of the last performed video shrink operations — original size, shrunk size, savings, and whether date/GPS/albums were preserved.');
+    }
+    if (paths.any((p) => p.contains('/logs'))) {
+      prompts.add('Inspect the most recent backend logs filtered for errors, warnings, or a specific filename.');
+    }
+    if (paths.any((p) => p.contains('/jobs'))) {
+      prompts.add('Check what background processes/jobs are currently running and show live progress.');
+    }
+    if (paths.any((p) => p.contains('diagnostics'))) {
+      prompts.add('Run library diagnostics to check missing previews/originals, visual indexing %, face clusters, and recent shrink stats.');
+    }
+    if (paths.any((p) => p.contains('/people/clusters'))) {
+      prompts.add('Discover unnamed face clusters and name a person (with multiple nicknames like `Sunil / Husband / Pati`).');
+    }
+    if (paths.any((p) => p.contains('/search/nl'))) {
+      prompts.add('Search for photos using natural language (e.g. `orange t shirt`, `husband smiling`, or `one eye closed`).');
+    }
+
     final apiCats = categories
         .where((c) => c != 'CLI Checks' && c != 'Inspect' && c != 'health')
         .take(5)
@@ -319,7 +341,7 @@ $readmeEndMarker''';
       final label = cat.replaceAll('-', ' ').replaceAll('_', ' ');
       prompts.add('List or inspect `$label` capabilities and show current status.');
     }
-    if (report.operations.any((o) => o.enabled && o.safety == OperationSafety.destructive)) {
+    if (enabled.any((o) => o.safety == OperationSafety.destructive)) {
       prompts.add('Preview any destructive action first and wait for my explicit `confirm: true` before executing.');
     }
     return prompts;
